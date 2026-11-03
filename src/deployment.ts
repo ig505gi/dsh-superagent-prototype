@@ -46,13 +46,31 @@ export const GithubAccountsSchema = z.object({
   repository: z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/, 'owner/name').default(''),
   cli: z.string().trim().default(''),
 })
+export const GitlabProjectSchema = z.object({
+  host: z.string().trim().regex(/^([A-Za-z0-9.-]+)?$/, 'gitlab.example.com').default(''),
+  project: z.string().trim().regex(/^([A-Za-z0-9_.\-/]+)?$/, 'group/project').default(''),
+  cli: z.string().trim().default(''),
+})
 export const FeishuBotSchema = z.object({ cli: z.string().trim().default('') })
 /** Source configuration keys that affect deployment setup and trigger a restart when changed. */
-export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
+export const SETUP_FIELDS: Readonly<Record<string, readonly string[]>> = { github: Object.keys(GithubAccountsSchema.shape),
+  gitlab: Object.keys(GitlabProjectSchema.shape), feishu: Object.keys(FeishuBotSchema.shape) }
+
+/** The code host a deployment acts on; its CLI is the account the agent comments, pushes and opens merges as. */
+export type ForgeKind = 'github' | 'gitlab'
+export interface Forge {
+  kind: ForgeKind
+  /** Host name without a scheme, such as `github.com` or `gitlab.example.com`: git credentials and links are keyed by it. */
+  host: string
+  cli: string
+  login: string
+  noreply: string
+}
 
 export interface Deployment extends Machine {
+  /** The repository on the forge: `owner/name`, or a GitLab project path such as `group/sub/project`. */
   repository: string
-  github: { cli: string; login: string; noreply: string }
+  forge: Forge
   feishu?: FeishuBot
 }
 export interface FeishuBot { cli: string; appId: string; brand: 'feishu' | 'lark'; botId: string; name: string }
@@ -84,7 +102,7 @@ function parsed<T>(schema: z.ZodType<T>, text: string): T | undefined {
   return result.success ? result.data : undefined
 }
 /** Verify the agent's GitHub CLI identity and push access to the configured repository. */
-export async function resolveDeployment(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<Deployment> {
+export async function resolveGithub(machine: Machine, github: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<Deployment> {
   const { stateDir } = machine
   const accounts = GithubAccountsSchema.parse(github ?? {})
   const remote = accounts.repository
@@ -102,7 +120,56 @@ export async function resolveDeployment(machine: Machine, github: unknown, probe
   if (!access) throw new SetupError('repositoryUnreported', { repository: remote })
   const repository = access.name
   if (access.push !== true) throw new SetupError('repositoryReadOnly', { account: agent.login, repository })
-  return { ...machine, repository, github: { cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
+  return { ...machine, repository, forge: { kind: 'github', host: 'github.com', cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
+}
+
+/** The GitLab instance fields, in the shape `glab api` reports them. */
+const GitlabUser = z.object({ id: z.number().int().positive(), username: z.string().min(1), email: z.string().optional() })
+const GitlabProject = z.object({ path_with_namespace: z.string().min(1),
+  permissions: z.object({ project_access: z.object({ access_level: z.number().int() }).nullish(),
+    group_access: z.object({ access_level: z.number().int() }).nullish() }).nullish() })
+/** Developer and above may push; GitLab reports Guest as 10, Reporter as 20 and Developer as 30. */
+const MAY_PUSH = 30
+/**
+ * Verify the agent's GitLab CLI identity and push access to the configured project on a self-hosted instance.
+ * `project` is a full path such as `group/sub/project`, which the API addresses in its URL-encoded form.
+ */
+export async function resolveGitlab(machine: Machine, gitlab: unknown, probe: Probe, path = process.env.PATH ?? ''): Promise<Deployment> {
+  const { stateDir } = machine
+  const account = GitlabProjectSchema.parse(gitlab ?? {})
+  if (!account.host) throw new SetupError('gitlabHostUnset')
+  if (!account.project) throw new SetupError('projectUnset')
+  if (!account.cli) throw new SetupError('gitlabCliUnset')
+  let cli: string
+  try { cli = executable(account.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('gitlabCliMissing', { output: reason(error) }) }
+  const text = await probe([cli, 'api', 'user']).catch((error: unknown) => { throw new SetupError('gitlabCliSignedOut', { output: reason(error) }) })
+  const agent = parsed(GitlabUser, text)
+  if (!agent) throw new SetupError('gitlabCliNoAccount')
+  const id = encodeURIComponent(account.project)
+  const access = parsed(GitlabProject, await probe([cli, 'api', `projects/${id}`]).catch((error: unknown) => {
+    throw new SetupError('projectUnreadable', { account: agent.username, repository: account.project, output: reason(error) })
+  }))
+  if (!access) throw new SetupError('projectUnreported', { repository: account.project })
+  const repository = access.path_with_namespace
+  // A project without either permission block is one the agent can read but not push to; GitLab omits them for outsiders.
+  const level = Math.max(access.permissions?.project_access?.access_level ?? 0, access.permissions?.group_access?.access_level ?? 0)
+  if (level < MAY_PUSH) throw new SetupError('projectReadOnly', { account: agent.username, repository })
+  const noreply = agent.email || `${agent.username}@users.noreply.${account.host}`
+  return { ...machine, repository, forge: { kind: 'gitlab', host: account.host, cli, login: agent.username, noreply } }
+}
+
+/**
+ * Resolve the deployment's forge from the Source blocks: GitHub when its repository is set, GitLab when its instance or
+ * project is, and one of them only. Machine limits apply to both.
+ */
+export async function resolveDeployment(machine: Machine, sources: { github?: unknown; gitlab?: unknown }, probe: Probe,
+  path = process.env.PATH ?? ''): Promise<Deployment> {
+  const github = GithubAccountsSchema.parse(sources.github ?? {})
+  const gitlab = GitlabProjectSchema.parse(sources.gitlab ?? {})
+  const wantsGithub = !!github.repository
+  const wantsGitlab = !!gitlab.host || !!gitlab.project
+  if (wantsGithub && wantsGitlab) throw new SetupError('forgeAmbiguous')
+  return wantsGitlab ? await resolveGitlab(machine, gitlab, probe, path) : await resolveGithub(machine, github, probe, path)
 }
 
 const AuthStatus = z.object({ appId: z.string().regex(/^cli_[A-Za-z0-9]+$/), brand: z.enum(['feishu', 'lark']).default('feishu'), identities: z.object({ bot: z.object({ status: z.string() }) }) })
