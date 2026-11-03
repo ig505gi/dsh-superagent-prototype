@@ -47,7 +47,7 @@ export const GithubAccountsSchema = z.object({
   cli: z.string().trim().default(''),
 })
 export const GitlabProjectSchema = z.object({
-  host: z.string().trim().regex(/^([A-Za-z0-9.-]+)?$/, 'gitlab.example.com').default(''),
+  host: z.string().trim().regex(/^([A-Za-z0-9.-]+(:\d{1,5})?)?$/, 'gitlab.example.com').default(''),
   project: z.string().trim().regex(/^([A-Za-z0-9_.\-/]+)?$/, 'group/project').default(''),
   cli: z.string().trim().default(''),
 })
@@ -123,6 +123,8 @@ export async function resolveGithub(machine: Machine, github: unknown, probe: Pr
   return { ...machine, repository, forge: { kind: 'github', host: 'github.com', cli, login: agent.login, noreply: `${agent.id}+${agent.login}@users.noreply.github.com` } }
 }
 
+/** The host name of an instance address, without the port it may be served on (`gitlab.example.com:8443`). */
+export const hostnameOf = (host: string): string => host.replace(/:\d+$/, '')
 /** The GitLab instance fields, in the shape `glab api` reports them. */
 const GitlabUser = z.object({ id: z.number().int().positive(), username: z.string().min(1), email: z.string().optional() })
 const GitlabProject = z.object({ path_with_namespace: z.string().min(1),
@@ -154,7 +156,8 @@ export async function resolveGitlab(machine: Machine, gitlab: unknown, probe: Pr
   // A project without either permission block is one the agent can read but not push to; GitLab omits them for outsiders.
   const level = Math.max(access.permissions?.project_access?.access_level ?? 0, access.permissions?.group_access?.access_level ?? 0)
   if (level < MAY_PUSH) throw new SetupError('projectReadOnly', { account: agent.username, repository })
-  const noreply = agent.email || `${agent.username}@users.noreply.${account.host}`
+  // A commit address needs a domain, not a port: an instance served on one keeps it in `host` alone.
+  const noreply = agent.email || `${agent.username}@users.noreply.${hostnameOf(account.host)}`
   return { ...machine, repository, forge: { kind: 'gitlab', host: account.host, cli, login: agent.username, noreply } }
 }
 

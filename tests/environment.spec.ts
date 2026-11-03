@@ -59,6 +59,16 @@ describe('worker shims', () => {
     expect(config).toContain(`insteadOf = git@gitlab.example.com:`)
     expect(config).not.toContain('github.com')
   })
+  it('rewrites the SSH form an instance on a port actually has, which carries no port itself', async () => {
+    const glab = program(join(dir, 'glab-agent'), 'exit 0')
+    await writeEnvironment(testDeployment({ stateDir: dir, forge: { kind: 'gitlab', host: 'gitlab.example.com:8443', cli: glab,
+      login: 'agent-bot', noreply: 'agent-bot@users.noreply.gitlab.example.com' }, feishu: undefined }), [])
+    const config = readFileSync(workerGitConfig(dir), 'utf8')
+    expect(config).toContain(`[credential "https://gitlab.example.com:8443"]`)
+    // `git@host:path` cannot carry a port, so the rewrite pairs the bare name with the ported HTTPS address.
+    expect(config).toContain('insteadOf = git@gitlab.example.com:')
+    expect(config).toContain('insteadOf = ssh://git@gitlab.example.com:8443/')
+  })
   it('replace only what dsh-superagent wrote and refuse anything else in its places', async () => {
     await writeEnvironment(testDeployment({ stateDir: dir }), ['old-cli'])
     await writeEnvironment(testDeployment({ stateDir: dir }), [])

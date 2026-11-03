@@ -100,6 +100,12 @@ describe('setup', () => {
     // A self-managed instance has no noreply domain, so the commit address follows the instance.
     expect(deployment.forge.noreply).toBe('Agent-Bot@users.noreply.gitlab.example.com')
   })
+  it('keeps the port of an instance served on one, but not in the commit address', async () => {
+    program(join(dir, 'bin', 'glab-ported'), `case "$*" in\n  "api user") echo '{"id":9,"username":"Agent-Bot"}' ;;\n  *) echo '{"path_with_namespace":"group/widgets","permissions":{"project_access":{"access_level":40}}}' ;;\nesac`)
+    const deployment = await resolveDeployment(machine(), { gitlab: { host: 'gitlab.example.com:8443', project: 'group/widgets', cli: 'glab-ported' } }, probe, path)
+    expect(deployment.forge.host).toBe('gitlab.example.com:8443')
+    expect(deployment.forge.noreply).toBe('Agent-Bot@users.noreply.gitlab.example.com')
+  })
   it('names what GitLab setup needs, and refuses two forges at once', async () => {
     const needs = (code: string, values: Record<string, unknown>, gitlab: unknown) =>
       expect(resolveDeployment(machine(), { gitlab }, probe, path)).rejects.toEqual(setupError('gitlab', code, values))

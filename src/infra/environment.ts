@@ -7,7 +7,7 @@ import { lstat, mkdir, readdir, readFile, rename, unlink, writeFile } from 'node
 import { realpathSync } from 'node:fs'
 import { delimiter, join, resolve } from 'node:path'
 import type { SubprocessOutputReader, SubprocessRuntime } from '@deepseek-ai/dsh-subprocess'
-import type { Deployment, ForgeKind } from '../deployment.ts'
+import { hostnameOf, type Deployment, type ForgeKind } from '../deployment.ts'
 import { SetupError } from '../setup.ts'
 import { CliError } from './commands.ts'
 
@@ -116,7 +116,7 @@ export async function writeEnvironment(deployment: Pick<Deployment, 'stateDir' |
     '[user]', '\tuseConfigOnly = true',
     '[credential]', '\thelper =',
     `[credential "https://${forge.host}"]`, `\thelper = ${gitQuote(credentialHelper(forge.cli))}`,
-    `[url "https://${forge.host}/"]`, `\tinsteadOf = git@${forge.host}:`, `\tinsteadOf = ssh://git@${forge.host}/`,
+    `[url "https://${forge.host}/"]`, `\tinsteadOf = git@${hostnameOf(forge.host)}:`, `\tinsteadOf = ssh://git@${forge.host}/`,
     // Include Git LFS filters because the operator's global gitconfig (which usually holds them) is ignored.
     '[filter "lfs"]', '\tclean = git-lfs clean -- %f', '\tsmudge = git-lfs smudge -- %f', '\tprocess = git-lfs filter-process', '\trequired = true',
   ].join('\n') + '\n')
