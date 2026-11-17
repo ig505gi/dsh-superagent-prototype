@@ -7,6 +7,7 @@
 - id: dsh-superagent
   config:
     stateDir: <absolute path, for example /home/me/.dsh/state/superagent>
-# Feishu is optional: uncomment to enable its Source, then set the bot's lark-cli on the Feishu Source.
+# GitLab and DingTalk are enabled by the branch bundle. Set their Source fields in the panel and provide the DingTalk credentials through the service environment.
+# The legacy Feishu Source is disabled by default.
 # - id: dsh-superagent-feishu
 #   disabled: false

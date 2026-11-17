@@ -2,6 +2,32 @@
 
 Use this guide to install, configure and operate dsh-superagent. It covers accounts, startup checks, upgrades and troubleshooting, building on [001 Domain model](001-domain.md) through [005 Panel](005-panel.md).
 
+## GitLab and DingTalk branch
+
+This branch's default bundle enables the GitLab, DingTalk and local Paseo Sources. Paseo and DingTalk receive nothing until configured. The GitHub and Feishu instructions below describe the upstream prototype and do not configure this branch's default Sources.
+
+1. Install `glab`, sign its dedicated agent account into the target self-managed GitLab instance, and give it access to the project and its ticket branches. The target project must have a working Runner, an MR pipeline and a merge rule requiring the pipeline to succeed. Auto-merge also requires the agent account's merge permission and a GitLab version supporting the `auto_merge` API parameter.
+2. Create and publish a DingTalk application bot in Stream mode, add it to the target group and grant the application permission to send group messages. Supply its credentials to the DSH process using the environment variables `DINGTALK_CLIENT_ID` and `DINGTALK_CLIENT_SECRET`; never put their values in project files or logs. The host needs outbound access to DingTalk.
+3. Install and build the bundle, then create a dedicated profile as described below. In **Sources**, set the GitLab instance host, project path and agent `glab`; add each DingTalk group by its conversation ID. In **Policy**, add the DingTalk staff IDs that may start work. No group or sender is allowed by default.
+4. In **Execution**, configure a prepare command that creates a ticket directory and branch for the configured project. The Source supplies `DSH_SUPERAGENT_GITLAB_HOST`, `DSH_SUPERAGENT_GITLAB_PROJECT`, `DSH_SUPERAGENT_GITLAB_ACCOUNT` and `DSH_SUPERAGENT_GITLAB_COMMIT_EMAIL`. Keep the branch's final path segment equal to `DSH_SUPERAGENT_NAME` so the MR can be bound to the ticket.
+5. From an allowed user, mention the bot with a text request. To answer a pending question, a group participant mentions the bot and includes the ticket ID printed by the bot, such as `工单 12345678`. This keeps a new request separate from a pending answer. As with the original Source, group follow-ups are delivered to that ticket's worker without a new sender allowlist check. The panel shows the question and opens its worker Session.
+
+Previously saved custom prompts are preserved; review them for GitHub or Feishu instructions before using an existing profile.
+
+Only messages mentioning the bot in configured groups enter the ticket system; messages from other groups are discarded before storage. Stream robot messages can be lost during a disconnect and are not backfilled here; retry a request if no acknowledgement arrives. DingTalk's application-bot send API does not provide an idempotency key in this integration, so an ambiguous timeout may cause a repeated message on retry. Merge notices report the MR outcome, not deployment success. The target project's existing CI/CD owns deployment.
+
+### Local Paseo Codex conversations
+
+The Paseo Source observes only the selected Paseo agent IDs on the same host and OS account as the service. It resolves each agent's persisted Codex session under `~/.paseo/agents` and `~/.codex/sessions` (or `CODEX_HOME`). Select the Paseo **agent ID**, not the native Codex session ID. Other providers and remote hosts are not supported. The source has no outbound channel: read worker reports and questions in the panel or worker Session.
+
+Add each agent ID under Sources → Paseo, then add `operator` under Policy → Paseo. User text enters as an unaddressed inferred candidate, not an explicit request to the orchestrator. Automatic acceptance therefore requires Eval mode `auto` and a matching enabled rule; `observe` records what would be accepted without starting work. Review the rules before enabling auto, since the mode also affects other Sources. The stored Codex role marks the message as user text but does not independently authenticate which person or automation wrote it.
+
+On first selection the Source starts at the end of the rollout, with a bounded recent user/final-assistant context; old messages do not create Tickets. It consumes complete new records and persists offsets, so an ordinary service restart resumes without replaying them. A record over 4 MiB is discarded in full, including oversized tool output. A truncated or replaced rollout is refused; remove the session from the Source, save, then add it again to start from its new end. Context is stored with the Trigger and delivered as background, not as authorization. The Codex rollout format is provider-owned and may change; unknown records are ignored. The selected local session's plain text can reach the configured model and a Ticket worker.
+
+The CI display and worker notifications use an MR head pipeline only when its SHA matches the MR's source head. A merged-results pipeline can use a temporary merge commit instead; it will appear as unknown here, even though GitLab still applies its own merge checks.
+
+This integration has not yet been verified against a real DingTalk application or a real GitLab instance.
+
 ## What runs
 
 - **A dedicated DeepSeek Harness profile**, called `superagent` in this guide. Create it from the Web profile template. It loads the bundle and serves its panel on `127.0.0.1`. Keep it separate from the profile you work in: the plugin changes process-wide `PATH` and git settings, and its process needs independent restarts and upgrades.

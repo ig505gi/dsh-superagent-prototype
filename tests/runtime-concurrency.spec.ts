@@ -901,6 +901,27 @@ describe('the Executor\'s parts', () => {
     expect(execution.assignment).toContain('- Copy fixes (copy): Fix typos only.')
     expect(mandateInstructions({ strength: 'explicit' })).toBe('')
   })
+  it('allows only a confirmed Paseo plan to exceed the usual inferred-work limits', () => {
+    const mandate: Ticket['mandate'] = { strength: 'inferred', policyVersion: 'v1', scope: 'the confirmed plan',
+      basis: { source: 'paseo', via: 'admission', cell: 'listedUnaddressed', rules: ['agreed-internal-work', 'confirmed-paseo-plan'] },
+      actor: { source: 'paseo', id: 'operator' } }
+    const confirmed = mandateInstructions(mandate)
+    expect(confirmed).toContain('explicit confirmation of a concrete plan')
+    expect(confirmed).toContain('originating request asks to implement or repeat it')
+    expect(confirmed).toContain('public behavior, configuration and multiple modules may change')
+    expect(confirmed).toContain('If confirmation, scope or direction cannot be verified, stop and report dropped')
+    expect(confirmed).not.toContain('internal to one module')
+
+    const restricted = [
+      { ...mandate, basis: { ...mandate.basis, rules: ['agreed-internal-work'] } },
+      { ...mandate, basis: { ...mandate.basis, source: 'feishu' } },
+      { ...mandate, actor: { source: 'feishu', id: 'operator' } },
+      { ...mandate, actor: { source: 'paseo', id: 'someone-else' } },
+      { ...mandate, basis: { ...mandate.basis, via: 'bot' as const, observation: { mode: 'auto' as const } } },
+    ]
+    for (const other of restricted) expect(mandateInstructions(other)).toContain('internal to one module')
+    expect(mandateInstructions({ ...mandate, strength: 'explicit' })).toBe('')
+  })
   it('renders each kind of Input as its worker reads it, inline, and no reopen Input', () => {
     const asked = { id: 'tr1', source: 'feishu', threads: [{ source: 'feishu', id: 'oc:om_1' }], actor: { source: 'feishu', id: 'ou_a' }, human: true,
       at: '2026-09-01T00:00:00Z', text: 'Which page?', meta: {} } as Trigger

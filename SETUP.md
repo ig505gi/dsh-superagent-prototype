@@ -1,5 +1,7 @@
 # SETUP
 
+This branch uses self-managed GitLab and DingTalk. Follow the GitLab and DingTalk section in [docs/006-deployment.md](docs/006-deployment.md); the instructions below describe the original GitHub and Feishu prototype.
+
 Instructions for an agent that sets up dsh-superagent with its operator. If you are a person, ask your coding agent to read this file and follow it.
 
 ## How to run the setup

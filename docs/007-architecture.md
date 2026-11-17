@@ -369,6 +369,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an Issue's or pull request's conversation by page |
 | `src/sources/gitlab-api.ts` | `glab api` calls against the deployment's instance: the URL-encoded project path, one validated record, a flattened list, and a write |
 | `src/sources/gitlab-trigger.ts` | GitLab notes, Issue and merge request bodies, and pipelines as Triggers, with the kind-prefixed Thread ids and GitLab addresses |
+| `src/sources/gitlab.ts` | The GitLab Source: polls ticket-bound merge requests and their current-head pipeline |
+| `src/sources/gitlab-mr.ts` | GitLab merge request binding, close observation and terminal notices |
+| `src/sources/dingtalk.ts` | DingTalk Stream intake, group scope and outbound application-bot messages |
+| `src/sources/paseo.ts` | Local Paseo Codex intake, bounded context, durable cursors, numbered answers routed to the original ticket, and pending-question recovery |
+| `src/sources/paseo-channel.ts` | Paseo notifications through the local daemon SDK, stable transport message IDs, and notification markers excluded from human intake |
 | `src/sources/feishu.ts` | The Feishu kind and plugin entry, exported as `./feishu-watch` |
 | `src/sources/feishu-trigger.ts` | Feishu messages as Triggers, by one rule for live events, history pages and topic pages |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
@@ -399,7 +404,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
 
-`src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
+The bundle builds separate Source plugin entries. The branch's default patch enables GitLab and DingTalk and disables GitHub and Feishu.
 
 ## Tests
 
@@ -413,6 +418,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/commands.spec.ts` | CLI calls as the deployment's accounts, the Channels' answers, and repository-scoped GitHub calls |
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/gitlab-api.spec.ts`, `tests/gitlab-trigger.spec.ts` | The `glab api` calls, and GitLab links, senders and triggers | GitLab links, senders and triggers: kind-prefixed ids, note positions, pipeline revisions |
+| `tests/gitlab-dingtalk.spec.ts` | DingTalk intake and questions, GitLab MR binding, pipeline changes and merge notices on in-memory repositories |
+| `tests/paseo.spec.ts` | Paseo session resolution, filtering, cursors, inferred intake, numbered answers, and pre-upgrade question recovery |
+| `tests/paseo-channel.spec.ts` | Paseo transport receipts, notification filtering, reply instructions and sanitized failures |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |

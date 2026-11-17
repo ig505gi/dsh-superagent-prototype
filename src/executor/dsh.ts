@@ -85,13 +85,21 @@ export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: 
   host.store.triggers.get(ticket.origin.triggerId)
 
 /**
- * Returns additional system-prompt mandate instructions for a worker beyond the request: for work accepted proactively under
- * rules (`strength === 'inferred'`), restricts authorization to small internal changes within the rule scope; returns `''` for explicit requests.
+ * Returns the worker's authorization limits. The confirmed Paseo plan rule permits the user's confirmed scope;
+ * other inferred work stays limited to a small internal change, while explicit requests need no additional limit here.
  */
-export function mandateInstructions(mandate: Pick<Mandate, 'strength'>): string {
-  return mandate.strength === 'inferred' ? 'This ticket has limited proactive authorization. Independently verify that it is a small change '
+export function mandateInstructions(mandate: Pick<Mandate, 'strength'> & Partial<Pick<Mandate, 'basis' | 'actor'>>): string {
+  if (mandate.strength !== 'inferred') return ''
+  if (mandate.basis?.source === 'paseo' && mandate.basis.via !== 'bot' && mandate.actor?.source === 'paseo'
+    && mandate.actor.id === 'operator' && mandate.basis.rules?.includes('confirmed-paseo-plan')) {
+    return 'This Paseo ticket was accepted under confirmed-paseo-plan. Independently verify that the source conversation contains the user’s '
+      + 'explicit confirmation of a concrete plan and that the originating request asks to implement or repeat it. Within the accepted '
+      + 'and confirmed scope, public behavior, configuration and multiple modules may change as necessary. Do not infer additional product '
+      + 'decisions or expand scope. If confirmation, scope or direction cannot be verified, stop and report dropped.'
+  }
+  return 'This ticket has limited proactive authorization. Independently verify that it is a small change '
     + 'internal to one module within the accepted rule scope. If it requires public-interface or behavior changes, new interaction, product '
-    + 'decisions or clarification, stop and report dropped; do not expand scope.' : ''
+    + 'decisions or clarification, stop and report dropped; do not expand scope.'
 }
 /** Builds a newly accepted ticket's Execution metadata: its worktree name, workspace directory, and assignment text. */
 export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>, settings: Settings,
@@ -121,6 +129,9 @@ const capped = (text: string, limit: number, read: string) =>
 export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger) {
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
     ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
+    ...(trigger.source === 'paseo' ? { reply_available: !!trigger.channel, conversation: trigger.meta.context ?? [],
+      ...(typeof trigger.meta.answerToQuestion === 'string' ? { answering: { ticket_id: trigger.meta.answerToTicket,
+        question: trigger.meta.answerToQuestion } } : {}) } : {}),
     ...(repliesTo ? { replies_to: { trigger_id: repliesTo.id, preview: repliesTo.text.replace(/\s+/g, ' ').slice(0, 160) } } : {}) }
 }
 /** Formats a peer trigger from the ticket's acceptance batch with author, timestamp, 160-character preview, and read resource path. */

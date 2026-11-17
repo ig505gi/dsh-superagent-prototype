@@ -89,8 +89,8 @@ describe('setup', () => {
     const glab = (file: string, body: string): string => program(file, body)
     glab(join(dir, 'bin', 'glab'), [
       'case "$*" in',
-      '  "api user") echo \'{"id":9,"username":"Agent-Bot"}\' ;;',
-      '  "api projects/group%2Fsub%2Fwidgets") echo \'{"path_with_namespace":"group/sub/widgets","permissions":{"project_access":{"access_level":40}}}\' ;;',
+      '  "api user --hostname gitlab.example.com") echo \'{"id":9,"username":"Agent-Bot"}\' ;;',
+      '  "api projects/group%2Fsub%2Fwidgets --hostname gitlab.example.com") echo \'{"path_with_namespace":"group/sub/widgets","permissions":{"project_access":{"access_level":40}}}\' ;;',
       '  *) echo "unexpected $*" >&2; exit 1 ;;',
       'esac',
     ].join('\n'))
@@ -101,7 +101,7 @@ describe('setup', () => {
     expect(deployment.forge.noreply).toBe('Agent-Bot@users.noreply.gitlab.example.com')
   })
   it('keeps the port of an instance served on one, but not in the commit address', async () => {
-    program(join(dir, 'bin', 'glab-ported'), `case "$*" in\n  "api user") echo '{"id":9,"username":"Agent-Bot"}' ;;\n  *) echo '{"path_with_namespace":"group/widgets","permissions":{"project_access":{"access_level":40}}}' ;;\nesac`)
+    program(join(dir, 'bin', 'glab-ported'), `case "$*" in\n  "api user --hostname gitlab.example.com:8443") echo '{"id":9,"username":"Agent-Bot"}' ;;\n  "api projects/group%2Fwidgets --hostname gitlab.example.com:8443") echo '{"path_with_namespace":"group/widgets","permissions":{"project_access":{"access_level":40}}}' ;;\n  *) exit 1 ;;\nesac`)
     const deployment = await resolveDeployment(machine(), { gitlab: { host: 'gitlab.example.com:8443', project: 'group/widgets', cli: 'glab-ported' } }, probe, path)
     expect(deployment.forge.host).toBe('gitlab.example.com:8443')
     expect(deployment.forge.noreply).toBe('Agent-Bot@users.noreply.gitlab.example.com')
@@ -117,10 +117,10 @@ describe('setup', () => {
     const signedOut = program(join(dir, 'bin', 'glab-broken'), 'exit 1')
     await needs('gitlabCliSignedOut', {}, { host: 'gitlab.example.com', project: 'group/widgets', cli: signedOut })
     // Guest access is not enough to push, and GitLab reports no permission block to an outsider at all.
-    const guest = program(join(dir, 'bin', 'glab-guest'), `case "$*" in\n  "api user") echo '{"id":9,"username":"Agent-Bot"}' ;;\n  *) echo '{"path_with_namespace":"group/widgets","permissions":{"project_access":{"access_level":20}}}' ;;\nesac`)
+    const guest = program(join(dir, 'bin', 'glab-guest'), `case "$*" in\n  "api user --hostname gitlab.example.com") echo '{"id":9,"username":"Agent-Bot"}' ;;\n  *) echo '{"path_with_namespace":"group/widgets","permissions":{"project_access":{"access_level":20}}}' ;;\nesac`)
     await needs('projectReadOnly', { account: 'Agent-Bot', repository: 'group/widgets' },
       { host: 'gitlab.example.com', project: 'group/widgets', cli: guest })
-    const outsider = program(join(dir, 'bin', 'glab-outsider'), `case "$*" in\n  "api user") echo '{"id":9,"username":"Agent-Bot"}' ;;\n  *) echo 'HTTP 404' >&2; exit 1 ;;\nesac`)
+    const outsider = program(join(dir, 'bin', 'glab-outsider'), `case "$*" in\n  "api user --hostname gitlab.example.com") echo '{"id":9,"username":"Agent-Bot"}' ;;\n  *) echo 'HTTP 404' >&2; exit 1 ;;\nesac`)
     await needs('projectUnreadable', { account: 'Agent-Bot', repository: 'group/widgets', output: expect.stringContaining('HTTP 404') as unknown },
       { host: 'gitlab.example.com', project: 'group/widgets', cli: outsider })
     expect(resolveDeployment(machine(), { github: { repository: 'acme/widgets', cli: 'gh' },

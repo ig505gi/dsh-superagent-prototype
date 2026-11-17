@@ -1,5 +1,7 @@
 # dsh-superagent
 
+This branch adapts the prototype to a self-managed GitLab project and a DingTalk application bot. See [deployment](docs/006-deployment.md) for the branch setup and [PLAN.md](PLAN.md) for its scope; live platform integration is not yet verified.
+
 > **Research prototype for reference only, not an official DeepSeek product.** This code grew out of our team's day-to-day development work, with much of the engineering done by coding agents. Treat it as research code, not production-ready software. It may still contain bugs, and its coding style and engineering practices may be inconsistent. Review and adapt it before using it in your own environment.
 >
 > We have adapted it for publication, so it is not identical to our internal version or the implementation described in *Exploring Super-agent Design: Towards a More Autonomous Agent System*. Some designs discussed in the article are directions for future development and are not implemented in this prototype.
@@ -17,6 +19,12 @@ Setup has many steps, so an agent does it with you. Ask your coding agent:
 It asks one short question at a time, shows the full plan once, and then installs and configures everything. [SETUP.md](SETUP.md) is what it follows.
 
 ## Documentation
+
+### Answering a Paseo ticket
+
+Questions and usable results return to the Paseo conversation that started the ticket. Answer a question in that same conversation with `回复工单 <first 8 characters of the ticket ID>：<your answer>`. The answer continues that ticket; ordinary conversation still follows the existing admission policy. Wrong, ambiguous or closed ticket references are refused rather than creating another ticket. After an upgrade, outstanding questions on existing open Paseo tickets are sent automatically.
+
+The Source uses the local Paseo daemon at `127.0.0.1:6767`. Set `DSH_SUPERAGENT_PASEO_URL` for another local endpoint and provide a required password through `PASEO_PASSWORD`. Notification delivery uses a stable Paseo message ID; failures remain in the outbox for retry. The receiving Paseo agent is asked to display the notification without executing or answering it, and notification messages are excluded from human intake.
 
 Read the numbered documents in order; each builds only on the ones before it.
 

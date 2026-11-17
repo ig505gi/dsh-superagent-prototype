@@ -144,11 +144,11 @@ export async function resolveGitlab(machine: Machine, gitlab: unknown, probe: Pr
   if (!account.cli) throw new SetupError('gitlabCliUnset')
   let cli: string
   try { cli = executable(account.cli, path, workerBin(stateDir)) } catch (error) { throw new SetupError('gitlabCliMissing', { output: reason(error) }) }
-  const text = await probe([cli, 'api', 'user']).catch((error: unknown) => { throw new SetupError('gitlabCliSignedOut', { output: reason(error) }) })
+  const text = await probe([cli, 'api', 'user', '--hostname', account.host]).catch((error: unknown) => { throw new SetupError('gitlabCliSignedOut', { output: reason(error) }) })
   const agent = parsed(GitlabUser, text)
   if (!agent) throw new SetupError('gitlabCliNoAccount')
   const id = encodeURIComponent(account.project)
-  const access = parsed(GitlabProject, await probe([cli, 'api', `projects/${id}`]).catch((error: unknown) => {
+  const access = parsed(GitlabProject, await probe([cli, 'api', `projects/${id}`, '--hostname', account.host]).catch((error: unknown) => {
     throw new SetupError('projectUnreadable', { account: agent.username, repository: account.project, output: reason(error) })
   }))
   if (!access) throw new SetupError('projectUnreported', { repository: account.project })

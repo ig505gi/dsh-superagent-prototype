@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
+import { claimMr, readMr } from '../../sources/gitlab-mr.ts'
 import type { SourceContext } from '../../sources/host.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
@@ -17,6 +18,8 @@ export interface ExecutorToolsHost {
   readonly resources: ResourceHost
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
   readonly github: SourceContext
+  /** GitLab Source context, when the deployment uses a GitLab project. */
+  readonly gitlab?: SourceContext
   sendReplies(): Promise<void>
 }
 
@@ -85,10 +88,14 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
-        const pull = args.pr_number != null ? await readPull(host.github, args.pr_number, signal) : undefined
+        const gitlab = host.github.deployment.forge.kind === 'gitlab'
+        const source = gitlab ? host.gitlab : host.github
+        if (gitlab && !source) throw new Error('GitLab Source context is unavailable')
+        const mr = args.pr_number != null && gitlab ? await readMr(source!, args.pr_number, signal) : undefined
+        const pull = args.pr_number != null && !gitlab ? await readPull(host.github, args.pr_number, signal) : undefined
         // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
         return host.store.atomic(() => {
-          const refused = pull && claimPull(host.github, ticketId, pull)
+          const refused = mr ? claimMr(source!, ticketId, mr) : pull ? claimPull(host.github, ticketId, pull) : undefined
           if (refused) throw new Error(refused)
           const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
             ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),

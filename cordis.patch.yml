@@ -6,10 +6,17 @@
       name: dsh-superagent
     - id: dsh-superagent-github
       name: dsh-superagent/github-watch
+      disabled: true
     # Optional Feishu Source; requires configuring a bot CLI after enabling.
     - id: dsh-superagent-feishu
       name: dsh-superagent/feishu-watch
       disabled: true
+    - id: dsh-superagent-gitlab
+      name: dsh-superagent/gitlab-watch
+    - id: dsh-superagent-dingtalk
+      name: dsh-superagent/dingtalk-watch
+    - id: dsh-superagent-paseo
+      name: dsh-superagent/paseo-watch
     # The agent preset of every Executor Session (WORKER_PRESET in src/app/sessions.ts); the main Session has its own, below.
     # It is DSH's `standard` preset with only what a worker needs, and a shell whose foreground command moves to a background job
     # after 5 seconds, so a long command does not hold back a person's message, which the Session takes at its next step. Left
