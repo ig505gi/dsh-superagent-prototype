@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Engine, MemoryRepositories, key, type Candidate, type OutboundMessage, type Ticket } from '../src/core/index.ts'
 import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
@@ -10,6 +13,7 @@ import { testDeployment } from './fixtures/deployment.ts'
 import { resolveGitlab } from '../src/deployment.ts'
 import { composePrompt, defaultPrompts } from '../src/app/prompts.ts'
 import { DWClient, TOPIC_ROBOT } from 'dingtalk-stream'
+import { trashSync } from './fixtures/trash.ts'
 
 const message = (id: string, overrides: Record<string, unknown> = {}) => ({ msgId: id, conversationId: 'cid-group', conversationType: '2' as const,
   senderStaffId: 'alice', senderNick: 'Alice', robotCode: 'bot', createAt: 1_760_000_000_000, msgtype: 'text' as const,
@@ -62,8 +66,19 @@ function harness() {
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks(); vi.useRealTimers() })
 
 describe('DingTalk intake', () => {
+  beforeEach(() => {
+    for (const key of ['DINGTALK_CLIENT_ID', 'DINGTALK_CLIENT_ID_FILE', 'DINGTALK_CLIENT_SECRET', 'DINGTALK_CLIENT_SECRET_FILE']) {
+      vi.stubEnv(key, undefined)
+    }
+  })
+
   it('registers the Stream callback, acknowledges intake and reconnects after a disconnect', async () => {
-    vi.stubEnv('DINGTALK_CLIENT_ID', 'test-app'); vi.stubEnv('DINGTALK_CLIENT_SECRET', 'test-secret')
+    const dir = await mkdtemp(join(tmpdir(), 'dingtalk-credentials-'))
+    onTestFinished(() => trashSync(dir))
+    const idFile = join(dir, 'id'), secretFile = join(dir, 'secret')
+    await Promise.all([writeFile(idFile, 'test-app\n', { mode: 0o600 }), writeFile(secretFile, 'test-secret\r\n', { mode: 0o600 })])
+    vi.stubEnv('DINGTALK_CLIENT_ID_FILE', idFile)
+    vi.stubEnv('DINGTALK_CLIENT_SECRET_FILE', secretFile)
     const clients: DWClient[] = []
     const connect = vi.spyOn(DWClient.prototype, 'connect').mockImplementation(async function (this: DWClient) { clients.push(this); this.connected = true })
     vi.spyOn(DWClient.prototype, 'disconnect').mockImplementation(function (this: DWClient) { this.connected = false })
@@ -74,6 +89,7 @@ describe('DingTalk intake', () => {
     try {
       await vi.waitFor(() => expect(connect).toHaveBeenCalledTimes(1))
       const first = clients[0]!
+      expect(first.config).toMatchObject({ clientId: 'test-app', clientSecret: 'test-secret' })
       first.emit(TOPIC_ROBOT, { headers: { messageId: 'delivery-1' }, data: JSON.stringify(message('stream')) })
       await vi.waitFor(() => expect(ack).toHaveBeenCalledWith('delivery-1', null))
       expect(h.repo.triggers.get(key('dingtalk', 'cid-group', 'stream'))).toBeDefined()
@@ -81,6 +97,35 @@ describe('DingTalk intake', () => {
       await vi.waitFor(() => expect(connect).toHaveBeenCalledTimes(2), { timeout: 7000 })
     } finally { await disposers[1]!() }
   }, 10000)
+  it.each(['DINGTALK_CLIENT_ID', 'DINGTALK_CLIENT_SECRET'])('rejects conflicting sources for %s before opening a Stream or sending', async name => {
+    vi.stubEnv(name, 'synthetic-credential')
+    vi.stubEnv(`${name}_FILE`, '/example/credential')
+    const detail = `Set only one of ${name} and ${name}_FILE`
+    const connect = vi.spyOn(DWClient.prototype, 'connect').mockResolvedValue()
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    const h = harness(), report = vi.spyOn(h.ctx, 'report'), disposers: (() => unknown)[] = []
+    const host = { sources: { register: () => () => {} }, context: () => h.ctx }
+    applyDingtalk({ orchestrator: host, effect: (work: () => () => unknown) => { disposers.push(work()) } } as never)
+    try {
+      await vi.waitFor(() => expect(report).toHaveBeenCalledWith('dingtalk', { state: 'error', detail }))
+      const trigger = dingtalkTrigger(message('first'))
+      await expect(sendDingtalk({} as never, { id: 'out-1', channel: trigger.channel!, text: 'Done', kind: 'reply' })).rejects.toThrow(detail)
+      expect(connect).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    } finally { await disposers[1]!() }
+  })
+  it('requires an absolute readable credential file and omits its path from errors', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dingtalk-credentials-'))
+    onTestFinished(() => trashSync(dir))
+    const trigger = dingtalkTrigger(message('first'))
+    const send = () => sendDingtalk({} as never, { id: 'out-1', channel: trigger.channel!, text: 'Done', kind: 'reply' })
+    vi.stubEnv('DINGTALK_CLIENT_ID', 'test-app')
+    vi.stubEnv('DINGTALK_CLIENT_SECRET_FILE', 'relative')
+    await expect(send()).rejects.toThrow(/^DINGTALK_CLIENT_SECRET_FILE must be an absolute path$/)
+    vi.stubEnv('DINGTALK_CLIENT_SECRET_FILE', join(dir, 'missing'))
+    await expect(send()).rejects.toThrow(/^Cannot read DINGTALK_CLIENT_SECRET_FILE$/)
+  })
   it('creates a ticket, routes its question to the original group and delivers the answer to that ticket', async () => {
     const h = harness(), ticket = await h.accept()
     h.engine.report(ticket.id, { state: 'blocked', summary: 'Need a decision', question: 'Choose A or B' })

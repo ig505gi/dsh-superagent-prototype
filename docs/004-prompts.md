@@ -1,6 +1,6 @@
 # 004 Prompts
 
-This document explains what the agents read, what a team can edit, and when changes take effect. It builds on [000 Philosophy](000-philosophy.md) through [003 Execution](003-execution.md). Prompt text is written in English.
+This document explains what the agents read, what a team can edit, and when changes take effect. It builds on [000 Philosophy](000-philosophy.md) through [003 Execution](003-execution.md). Managed runtime prompt text is written in English.
 
 ## What a team writes
 
@@ -40,6 +40,27 @@ On an explicit human request, the main Session can also save overrides with `orc
 An override records which built-in text it was based on. Upgrades preserve the team's text. If the default changes, the panel marks the part **Default updated** and shows the difference beside the team's text. The team can keep its text, use the new default or edit it. Parts without overrides automatically follow new defaults.
 
 The main Session can read affected part names in `orchestrator_read prompts`, under `default_changed`.
+
+## Independent frontdesk conversation
+
+`prompts/frontdesk.md` is a standalone Chinese role asset for the human-facing Paseo conversation observed through a Paseo Source. The shared parts, overrides, assembly and version mechanism described in this document cover the managed orchestrator and worker roles and do not automatically load this asset.
+
+The frontdesk reads project code, documentation and Git history for discussion. It leaves implementation, Tickets, commits and MRs to the existing background workflow. Its existing write exception is an explicit request to pull the latest code: verify `main` and a clean checkout, then use the instance's existing Git configuration for a fast-forward-only sync. Provider, Plan mode and controller constraints still apply. The frontdesk role does not change these settings.
+
+There are two supported provisioning paths on the verified Paseo 0.17.4 API:
+
+- **New independent conversation.** Read the fixed asset, verify its reviewed hash and supply the text as `config.systemPrompt` when creating a top-level agent with the Paseo SDK. Preserve the intended provider, model, mode and project directory. This field is creation-only; ordinary user messages are reserved for the conversation. A later Source migration requires its own approval and verification.
+- **Existing conversation.** The server-only [frontdesk plugin example](../examples/paseo-frontdesk/README.md) uses `agent.open.before` to append the approved asset on interactive Codex opens whose agent ID, workspace ID and cwd match one configured tuple exactly. Paseo 0.17.4 composes a new developer-level instruction snapshot on resume when the instruction receipt changes (Codex 0.121.0 or newer). This keeps the agent ID, native thread, conversation history and existing intake binding. Developer instruction snapshots are outside the Paseo Source's `user.text` and final-answer message filter.
+
+The example is independently built against `@getpaseo/plugin` 0.17.4. The main application's SDK remains at 0.15.0. Installing, enabling, disabling or reloading a plugin with this hook makes open sessions across the daemon stale; each reopens before its next idle prompt, while running turns continue. The global `pluginsEnabled` switch requires explicit authorization before enabling it, as plugins have the daemon user's unsandboxed access. The example's preparation and verification are local; a separate approved deployment must check the effective receipt, native developer snapshot, unchanged identity and authorization, and absence of an extra work trigger before treating the role as active. See the [pinned lifecycle contract](https://github.com/getpaseo/paseo/blob/v0.17.4/public-docs/plugins/hooks.md#agentopenbefore).
+
+The role text is an original synthesis informed by these fixed revisions of published prompts and behavior guidance.
+
+- Natural tone and adapting answer length to the user. [OpenAI Cookbook](https://github.com/openai/openai-cookbook/blob/dfd760b4de0bd175b51ad05b9b5260c36dfea09c/examples/gpt-5/gpt-5-1_prompting_guide.ipynb)
+- Directly advancing clear requests and clarifying only missing essentials. [Vercel Chatbot](https://github.com/vercel/chatbot/blob/a8989b522fa3672a2ae52f053105e40993b36ca1/lib/ai/prompts.ts#L47-L80)
+- Using the existing conversation and avoiding repeated questions. [LangChain Open Deep Research](https://github.com/langchain-ai/open_deep_research/blob/1b7d2e80db9faa586165c60e09096dbbfd483a64/src/open_deep_research/prompts.py#L3-L41)
+- Coordinating a conversational frontdesk with a background supervisor. [OpenAI Realtime Agents](https://github.com/openai/openai-realtime-agents/blob/94c9e9116b581052655cff7b756cc5e02771cda1/src/app/agentConfigs/chatSupervisor/index.ts#L7-L74)
+- Weighing clarification costs and preserving authorization boundaries. [OpenAI Model Spec](https://github.com/openai/model_spec/blob/38fe813406f7bdcbee07b18a058e90ec09ae117a/model_spec.md#L3511-L3530)
 
 ## Assembly and precedence
 

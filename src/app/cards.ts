@@ -3,7 +3,7 @@ import { latestReport, reasonText, threadKey, ticketStage, type Decision, type M
   type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { pullOf } from '../sources/github-pull.ts'
 import { mergeRequestsOf } from '../sources/gitlab-mr.ts'
-import { batchLine, inputResource } from '../executor/dsh.ts'
+import { batchLine, inputResource } from '../executor/paseo.ts'
 
 /** Collapses whitespace and truncates text for display previews while keeping code, angle brackets, and links intact for model readers. */
 export function preview(text: string): string { return text.replace(/\s+/g, ' ').slice(0, 160) }

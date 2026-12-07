@@ -1,5 +1,5 @@
 /** Local Paseo Codex conversations, ticket notifications and explicitly numbered answers. */
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context } from '../runtime/context.ts'
 import { open, readFile, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -189,7 +189,7 @@ export const paseoKind: SourceKind<PaseoConfig> = {
   ] }],
   health: [SOURCE],
   channel: { allowed: (address, config) => config.sessions.some(session => session.id === address.agentId),
-    send: (_host, message) => sendPaseo(message), link: () => ({ url: '', label: { zh: 'Paseo 会话', en: 'Paseo conversation' } }) },
+    send: (host, message) => host.commands.paseoSend ? host.commands.paseoSend(message) : sendPaseo(message), link: () => ({ url: '', label: { zh: 'Paseo 会话', en: 'Paseo conversation' } }) },
   scope: ({ meta }, config) => config.sessions.some(item => item.id === meta.agentId)
     ? { listened: true, observed: true, row: String(meta.agentId) } : { listened: false, reason: 'session_not_allowed' },
   threadContext: {

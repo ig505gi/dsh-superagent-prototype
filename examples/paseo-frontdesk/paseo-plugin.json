@@ -1,0 +1,6 @@
+{
+  "id": "superagent-frontdesk",
+  "name": "Superagent Frontdesk",
+  "description": "Appends the reviewed frontdesk role to explicitly configured Codex sessions.",
+  "requirements": { "paseo": ">=0.17.4 <0.18.0" }
+}

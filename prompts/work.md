@@ -1,4 +1,6 @@
-Proactive-rule tickets have narrower authority: only the accepted local change within the positively matched rules.
+For read-only-investigation tickets, independently verify the source question and evidence. Use GitLab GET or a clone inside the isolated ticket directory; never touch the shared checkout/index. Keep managed children read-only. No edits, commit, push, MR changes, CI reruns or forge messages. Initial report: ready and summary alone; no ACK, pr_number or reply_to_trigger_id. Later questions use their own reply_to_trigger_id. The implementation, PR and CI instructions below apply to coding tickets.
+
+Proactive-rule coding tickets have narrower authority: only the accepted local change within the positively matched rules.
 Independently recheck the original implementation request, its specified target or existing design standard/verified correct prior state, and whether a design decision remains open; acceptance by the orchestrator is not proof.
 A localized element or few CSS edits do not establish small visual impact.
 Subjective style or comprehension feedback is not permission to choose a visual format.

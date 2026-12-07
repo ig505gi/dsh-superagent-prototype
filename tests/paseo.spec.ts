@@ -7,7 +7,7 @@ import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
 import { apply, conversationMessage, notifyPaseoQuestions, paseoChannel, paseoKind, pollSession, receivePaseo, resolveSession } from '../src/sources/paseo.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
-import { triggerMessage } from '../src/executor/dsh.ts'
+import { triggerMessage } from '../src/executor/paseo.ts'
 
 const agentId = 'd070f3ad-19fa-4af3-a3f0-479ef668bc66', sessionId = '01a1afa8-27f4-7840-b65d-a427d651c4eb'
 const at = '2026-11-06T07:00:00.000Z'

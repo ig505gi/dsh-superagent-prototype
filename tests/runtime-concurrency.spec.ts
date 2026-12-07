@@ -1,10 +1,14 @@
 /** Concurrent runtime behavior across overlapping triggers, deliveries, and worker launches. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
+import { Engine, key, latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
 import { Later } from '../src/app/effects.ts'
-import { reportRelay } from '../src/app/notices.ts'
-import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/dsh.ts'
-import { SettingsSchema } from '../src/policy.ts'
+import { reportRelay, resultRelay } from '../src/app/notices.ts'
+import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/paseo.ts'
+import { READ_ONLY_INVESTIGATION_RULE, settingsPolicy, SettingsSchema } from '../src/policy.ts'
+import { paseoKind, paseoTrigger } from '../src/sources/paseo.ts'
+import { join } from 'node:path'
+import { stat } from 'node:fs/promises'
+import { Store } from '../src/app/store.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
 import { CHAT, MEMBER, feishu, startRuntime, type Host } from './fixtures/host.ts'
@@ -27,6 +31,79 @@ const idle = (sessionId: string) => {
   agent.status = 'idle'
   h.ctx.emit('agent/status', { agent, status: 'idle' } as never)
 }
+
+describe('assignment launch waits for previous owned work cleanup', () => {
+  async function heldCleanup() {
+    const one = await h.acceptedTicket(feishu('1', '@bot 修一'))
+    const job = h.jobs.run(one.sessionId), child = h.subagents.spawn(one.sessionId)
+    const release = deferred(), childEntered = deferred(), ensure = vi.spyOn(h.runtime.sessions, 'ensure')
+    h.jobs.service.kill.mockImplementationOnce(() => 'requested')
+    const drain = h.subagents.service.drainChildren.getMockImplementation()!
+    h.subagents.service.drainChildren.mockImplementationOnce(async (parent, ids) => {
+      childEntered.resolve(); await release.promise; await drain(parent, ids)
+    })
+    const businessSends = () => h.deliveries.mock.calls.filter(([call]) => call.sessionId === one.sessionId && call.id.startsWith('dsh-superagent:')).length
+    const before = businessSends(), stopped = vi.spyOn(h.runtime.executor as unknown as { stopped(id: string): Promise<void> }, 'stopped')
+    let releasedJob = false
+    const releaseJob = () => {
+      if (releasedJob) return
+      releasedJob = true
+      if (h.jobs.service.list(one.sessionId).some(row => row.id === job && ['running', 'stopping'].includes(row.status))) h.jobs.end(job, 'killed')
+    }
+    h.runtime.executor.resume()
+    const pumping = h.runtime.pump()
+    await waitUntil(() => h.jobs.service.wait.mock.calls.some(([id]) => id === job))
+    await waitUntil(() => stopped.mock.calls.some(([id]) => id === one.ticket.id))
+    return { ...one, child, ensure, before, businessSends, releaseJob, childEntered, release,
+      finish: async () => { releaseJob(); release.resolve(); await pumping; await h.runtime.idle() } }
+  }
+
+  it('does not ensure or send while the old shell or child cleanup is unfinished', async () => {
+    const held = await heldCleanup()
+    try {
+      expect(held.ensure.mock.calls.filter(([id]) => id === held.sessionId)).toHaveLength(0)
+      expect(held.businessSends()).toBe(held.before)
+      held.releaseJob(); await held.childEntered.promise
+      expect(held.ensure.mock.calls.filter(([id]) => id === held.sessionId)).toHaveLength(0)
+      expect(latestAssignment(h.runtime.store.tickets.get(held.ticket.id)!)?.report).toBeUndefined()
+      expect(held.businessSends()).toBe(held.before)
+      await held.finish()
+      expect(latestAssignment(h.runtime.store.tickets.get(held.ticket.id)!)).toMatchObject({ state: 'running' })
+      expect(held.ensure.mock.calls.filter(([id]) => id === held.sessionId)).toHaveLength(1)
+      expect(h.subagents.live(held.child)).toBe(false)
+    } finally { await held.finish() }
+  })
+
+  it.each(['pause', 'closing', 'stop', 'replacement'] as const)('rechecks %s after old work cleanup before ensuring or sending', async action => {
+    const held = await heldCleanup()
+    let restoreClosing: (() => void) | undefined
+    try {
+      if (action === 'pause') await h.runtime.settings.pause(true, 'panel')
+      else if (action === 'closing') {
+        const closing = vi.spyOn(h.runtime as unknown as { closing(): boolean }, 'closing').mockReturnValue(true)
+        restoreClosing = () => { closing.mockRestore() }
+      }
+      else if (action === 'stop') h.runtime.engine.stopTicket(held.ticket.id)
+      else {
+        // Another transaction has replaced the pending window while this launch waits for its predecessor.
+        const ticket = h.runtime.store.tickets.get(held.ticket.id)!, previous = latestAssignment(ticket)!, at = new Date().toISOString()
+        h.runtime.store.tickets.save({ ...ticket, assignments: [...ticket.assignments.slice(0, -1),
+          { ...previous, state: 'ended', endedAt: at, endedReason: 'retried' },
+          { id: `replacement-${previous.id}`, state: 'pending', createdAt: at }] })
+      }
+      await held.finish()
+      expect(held.ensure.mock.calls.filter(([id]) => id === held.sessionId)).toHaveLength(0)
+      expect(held.businessSends()).toBe(held.before)
+      expect(h.runtime.store.tickets.get(held.ticket.id)!.assignments.every(assignment => assignment.report?.state !== 'failed')).toBe(true)
+      if (action === 'pause') {
+        expect(h.runtime.effects.pending('launch')).toBe(true)
+        vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6000 })
+        try { await h.runtime.settings.pause(false, 'panel'); await h.runtime.idle() } finally { vi.useRealTimers() }
+        expect(latestAssignment(h.runtime.store.tickets.get(held.ticket.id)!)).toMatchObject({ state: 'running' })
+      }
+    } finally { restoreClosing?.(); await held.finish() }
+  })
+})
 
 it('evaluates a message that arrives on a thread while an earlier candidate\'s card waits for its link, in the thread\'s next Eval', async () => {
   const gate = deferred()
@@ -103,6 +180,100 @@ it('runs prepare commands in the background, side by side, while accepts, intake
   prepare.resolve()
   await h.runtime.idle()
   expect(h.runtime.store.tickets.list().map(ticket => ticket.assignments.at(-1)!.state)).toEqual(['running', 'running'])
+})
+
+it('launches a trusted read-only investigation in the state-owned directory without running the configured implementation prepare', async () => {
+  const receiver = '5a63b5aa-f624-4ea0-9476-7c9b718356dd'
+  const settings = h.runtime.store.settings()
+  const rule = { id: READ_ONLY_INVESTIGATION_RULE, name: 'Read-only investigation', enabled: true, instruction: 'Read only.' }
+  const send = vi.fn(async () => 'sent' as const)
+  h.runtime.sources.register({ ...paseoKind, channel: { ...paseoKind.channel!, send } })
+  h.runtime.store.saveSettings({ ...settings, executor: { ...settings.executor, directory: join(h.directory, 'configured-work'),
+    prepare: 'git -C /srv/business worktree add "$DSH_SUPERAGENT_DIR"' },
+    sources: { ...settings.sources, paseo: { enabled: true, config: { sessions: [{ id: receiver }] } } },
+    policy: { ...settings.policy, rules: [...settings.policy.rules, rule], sources: { ...settings.policy.sources,
+      paseo: { allowed: [{ id: 'operator' }], admission: { [receiver]: { listedUnaddressed: 'inferred' } } } } } })
+  const prepares = () => h.subprocess.spawn.mock.calls.filter(([spec]) => spec.argv[0] === 'sh').length
+  const before = prepares()
+  const trigger = paseoTrigger(receiver, { id: 'investigation-input', at: '2026-11-28T00:00:00.000Z',
+    from: 'operator', text: 'Why did MR !8 fail? Investigate only.' }, [])
+  expect(h.runtime.receive(trigger)).toBe('stored')
+  await h.runtime.idle()
+  await h.runTool(h.runtime.masterId, 'orchestrator_eval', { trigger_id: trigger.id })
+  await h.runTool(h.runtime.masterId, 'orchestrator_eval_decide', {
+    trigger_id: trigger.id, decision: 'accept', title: 'Investigate CI', worktree_name: 'investigate-ci',
+    scope: 'Read-only root cause', reason: 'Asked why', intent_evidence: 'Investigate only.',
+    direction: { implementation_requested: false, investigation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'MR !8' },
+    rule_assessments: h.runtime.store.settings().policy.rules.filter(rule => rule.enabled).map(rule => ({
+      rule_id: rule.id, matched: rule.id === READ_ONLY_INVESTIGATION_RULE, reason: 'Judged from request',
+    })),
+  })
+  await h.runtime.idle()
+  const investigation = h.runtime.store.tickets.list()[0]!
+  expect(investigation.mandate).toMatchObject({ strength: 'inferred', basis: { source: 'paseo', row: receiver, rules: [READ_ONLY_INVESTIGATION_RULE] } })
+  expect(investigation.execution?.directory).toBe(join(h.directory, 'investigations', investigation.execution!.name))
+  expect((await stat(investigation.execution!.directory)).isDirectory()).toBe(true)
+  expect(latestAssignment(investigation)?.state).toBe('running')
+  expect(prepares()).toBe(before)
+  const ticketId = investigation.id, owner = 'worker-' + ticketId
+  const reply = { purpose: 'result' as const, ticketId, text: 'Evidence found' }
+  expect(() => h.runtime.engine.reply(reply)).toThrow('Ticket is not ready')
+  expect(() => h.runtime.engine.reply({ purpose: 'acknowledgement', ticketId, triggerId: trigger.id, text: 'ACK' })).toThrow('initial read-only investigation')
+  expect(() => h.runtime.engine.reply({ purpose: 'answer', triggerId: trigger.id, text: 'Premature answer' })).toThrow('initial read-only investigation')
+  await expect(h.runTool(owner, 'orchestrator_report', { state: 'ready', summary: 'Evidence found', reply_to_trigger_id: trigger.id }))
+    .rejects.toThrow('initial read-only investigation')
+  await expect(h.runTool(owner, 'orchestrator_report', { state: 'ready', summary: 'Evidence found', pr_number: 8 }))
+    .rejects.toThrow('without claiming')
+  expect(send).not.toHaveBeenCalled()
+  await h.runTool(owner, 'orchestrator_report', { state: 'ready', summary: 'Evidence found' })
+  await h.runtime.idle()
+  const report = h.relays(h.runtime.masterId).find(item => item.kind === 'worker_report' && item.reply_purpose === 'result')
+  expect(report).toMatchObject({ reply_purpose: 'result', reply_ticket_id: ticketId })
+  expect(report).not.toHaveProperty('answer_to')
+  const complete = h.runtime.store.tickets.get(ticketId)!
+  expect(resultRelay(complete, 'ready', 'same evidence').id).toBe(resultRelay(complete, 'ready', 'rephrased evidence').id)
+  await expect(h.runTool(owner, 'orchestrator_report', { state: 'ready', summary: 'Evidence found' })).rejects.toThrow('Ticket ended')
+  expect(() => h.runtime.engine.reply({ ...reply, triggerId: trigger.id })).toThrow('initial read-only investigation')
+  expect(() => h.runtime.engine.reply({ purpose: 'answer', triggerId: trigger.id, text: 'Duplicate answer' })).toThrow('initial read-only investigation')
+  const first = h.runtime.engine.reply(reply)
+  expect(first).toMatchObject({ id: key('investigation-result', ticketId), reused: false })
+  await h.runtime.idle()
+  expect(h.runtime.engine.reply({ ...reply, text: 'Rephrased conclusion' })).toMatchObject({ id: first.id, status: 'sent', reused: true })
+  await h.runtime.idle()
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(h.runtime.store.receipts.get(first.id)).toMatchObject({ status: 'sent', text: reply.text, channel: trigger.channel })
+
+  // A new engine and store connection must recognize the durable result receipt, even after losing all in-memory state.
+  const reopened = new Store(join(h.directory, 'orchestrator.sqlite'))
+  try {
+    const scope = { scope: () => ({ listened: true as const, observed: true }) }
+    const unexpectedSend = vi.fn()
+    const engine = new Engine({ repo: reopened, scope, policy: () => settingsPolicy(reopened.settings(), scope),
+      assessor: { request: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
+      outbox: { status: id => reopened.receipts.get(id)?.status, send: unexpectedSend, withdraw: vi.fn() } })
+    expect(engine.reply({ ...reply, text: 'Same findings after restart' })).toMatchObject({ id: first.id, status: 'sent', reused: true })
+    expect(unexpectedSend).not.toHaveBeenCalled()
+  } finally { reopened.close() }
+
+  const followup = { ...paseoTrigger(receiver, { id: 'new-question', from: 'operator',
+    at: '2026-11-28T00:01:00.000Z', text: 'Which job produced the error?' }, []), threads: trigger.threads }
+  h.runtime.receive(followup)
+  await h.runtime.idle()
+  await h.runTool(owner, 'orchestrator_report', { state: 'ready', summary: 'The coverage job', reply_to_trigger_id: followup.id })
+  await h.runtime.idle()
+  expect(h.relays(h.runtime.masterId).find(item => item.kind === 'worker_report' && item.answer_to === followup.id))
+    .toMatchObject({ reply_purpose: 'answer' })
+  h.runtime.engine.reply({ purpose: 'answer', triggerId: followup.id, text: 'The coverage job' })
+  await h.runtime.idle()
+  expect(send).toHaveBeenCalledTimes(2)
+  expect(h.runtime.engine.reply({ ...reply, text: 'Duplicate result after follow-up' })).toMatchObject({ id: first.id, reused: true })
+  await h.runtime.idle()
+  expect(send).toHaveBeenCalledTimes(2)
+
+  const normal = await h.acceptedTicket(feishu('3', '@bot 修 copy'))
+  await h.runtime.idle()
+  expect(normal.ticket.execution?.directory).toBe(join(h.directory, 'configured-work', normal.ticket.execution!.name))
+  expect(prepares()).toBe(before + 1)
 })
 
 it('keeps a launch that a pause cut short queued, and finishes it once processing resumes', async () => {

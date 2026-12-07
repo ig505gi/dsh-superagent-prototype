@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "promptSha256": "0aba15a4ed1871d5728cc33461f10821ea690fdc3e702ca10b85837f0b1af071",
+  "targets": [
+    {
+      "agentId": "6dbb8c45-832d-46f9-8a7d-d765990380c1",
+      "cwd": "/home/ians-agent/Developer_vion/cube-vion-lab",
+      "workspaceId": "wks_d928e3dd5dfbe896"
+    },
+    {
+      "agentId": "aeadfb63-9742-4abc-a9f8-649fafcc58d4",
+      "cwd": "/home/ians-agent/Developer_vion/vion-platform",
+      "workspaceId": "wks_5cb9bb62a3b33d18"
+    }
+  ]
+}

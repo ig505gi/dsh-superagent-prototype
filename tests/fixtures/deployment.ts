@@ -1,5 +1,5 @@
 /** Default deployment and machine fixtures for tests. */
-import type { Volatile } from '@deepseek-ai/cordis'
+import type { Volatile } from '../../src/runtime/context.ts'
 import type { Deployment, Machine } from '../../src/deployment.ts'
 
 /** Mutable Volatile reference for simulating live configuration updates. */

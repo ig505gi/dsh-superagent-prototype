@@ -6,9 +6,10 @@ import { LIMITS } from './limits.ts'
 import { z } from 'zod'
 import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionRow } from './admission.ts'
 import { key, type AssessmentOutcome, type Mandate, type Policy, type PolicyEffect, type SourceScope, type Strength, type Thread, type Ticket,
-  type Trigger, type ActorRef, type GateResult } from './core/index.ts'
+  type Trigger, type ActorRef, type GateResult, type MandateBasis, READ_ONLY_INVESTIGATION_RULE, isReadOnlyInvestigation } from './core/index.ts'
 import { sameName } from './infra/text.ts'
 import { WORKER_COMMANDS } from './infra/environment.ts'
+export { READ_ONLY_INVESTIGATION_RULE, isReadOnlyInvestigation } from './core/model.ts'
 
 export const RuleIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
 export const RuleMatchSchema = z.object({ rule_id: RuleIdSchema, reason: z.string().trim().min(1).max(500) }).strict()
@@ -17,15 +18,17 @@ export const RuleAssessmentSchema = RuleMatchSchema.extend({ matched: z.boolean(
 export type RuleAssessment = z.infer<typeof RuleAssessmentSchema>
 export const AdmissionDirectionSchema = z.object({
   implementation_requested: z.boolean(),
+  investigation_requested: z.boolean().optional(),
   target_basis: z.enum(['specified', 'existing-standard', 'undetermined']),
   requires_design_decision: z.boolean(),
   evidence: z.string().trim().min(1).max(700),
 }).strict()
 export type AdmissionDirection = z.infer<typeof AdmissionDirectionSchema>
-/** Check whether an assessment established implementation intent and a settled target without open design decisions. */
+/** Check for one established work intent with a settled target and no open design decision. */
 export function directionAllowed(value: unknown): value is AdmissionDirection {
   const result = AdmissionDirectionSchema.safeParse(value)
-  return result.success && result.data.implementation_requested && result.data.target_basis !== 'undetermined' && !result.data.requires_design_decision
+  return result.success && result.data.implementation_requested !== (result.data.investigation_requested === true)
+    && result.data.target_basis !== 'undetermined' && !result.data.requires_design_decision
 }
 export interface Assessment {
   decision: 'accept' | 'ignore' | 'unavailable'; rule_assessments: RuleAssessment[]; direction: unknown
@@ -37,7 +40,8 @@ export interface Assessment {
  * inferred candidate only in `auto` mode (otherwise recording it as `would_accept`).
  * @throws when `rule_assessments` does not cover every enabled rule exactly once, or an accept omits `intent_evidence`.
  */
-export function assessmentOutcome(assessment: Assessment, settings: Pick<Settings, 'policy' | 'eval'>, strength: Strength): AssessmentOutcome {
+export function assessmentOutcome(assessment: Assessment, settings: Pick<Settings, 'policy' | 'eval'>, strength: Strength,
+  trigger?: Pick<Trigger, 'source' | 'human' | 'actor' | 'addressed' | 'meta'>, basis?: MandateBasis): AssessmentOutcome {
   const enabled = settings.policy.rules.filter(rule => rule.enabled)
   const judged = assessment.rule_assessments
   const ids = new Set(judged.map(item => item.rule_id))
@@ -50,13 +54,25 @@ export function assessmentOutcome(assessment: Assessment, settings: Pick<Setting
   if (assessment.decision !== 'accept') return { kind: assessment.decision, reason: assessment.reason, audit }
   if (!directionAllowed(assessment.direction)) return { kind: 'ignore', audit, reason: { code: 'directionUnsettled' } }
   if (!matches.length) return { kind: 'ignore', audit, reason: { code: 'noRuleMatched' } }
+  const investigation = assessment.direction.investigation_requested === true
+  const investigationRule = matches.some(match => match.rule_id === READ_ONLY_INVESTIGATION_RULE)
+  // A read-only inquiry begins no implementation mandate. Its dedicated rule applies only to an allowed human in a selected Paseo conversation.
+  if (investigation && (!trigger?.human || trigger.source !== 'paseo' || trigger.addressed
+    || !basis || basis.row !== trigger.meta.agentId
+    || !isReadOnlyInvestigation({ strength, actor: trigger.actor, basis: { ...basis, rules: matches.map(match => match.rule_id) } })
+    || !settings.policy.sources.paseo?.allowed.some(actor => sameName(actor.id, trigger.actor.id)))) {
+    return { kind: 'ignore', audit, reason: 'Read-only investigation requires the dedicated rule and an allowed Paseo operator request.' }
+  }
+  if (investigationRule && !investigation) {
+    return { kind: 'ignore', audit, reason: 'The read-only investigation rule grants no implementation authority.' }
+  }
   if (!assessment.intent_evidence) throw new Error('Acceptance requires intent_evidence')
   const { title, scope, worktree_name: name } = assessment
   if (strength === 'inferred' && settings.eval.mode !== 'auto') {
     const proposal = { title, scope, worktree_name: name }
     return { kind: 'ignore', audit: { ...audit, would_accept: true, proposal }, reason: { code: 'observed', values: { text: assessment.reason } } }
   }
-  return { kind: 'accept', title, scope, reason: assessment.reason, ...(assessment.acknowledgement ? { acknowledgement: assessment.acknowledgement } : {}),
+  return { kind: 'accept', title, scope, reason: assessment.reason, ...(!investigation && assessment.acknowledgement ? { acknowledgement: assessment.acknowledgement } : {}),
     rules: matches.map(match => match.rule_id), audit, ...(name ? { name } : {}) }
 }
 const DEFAULT_RULES = [
@@ -67,7 +83,16 @@ const DEFAULT_RULES = [
 export const RuleSchema = z.object({ id: RuleIdSchema, name: z.string().trim().min(1).max(LIMITS.ruleName), enabled: z.boolean(),
   instruction: z.string().trim().min(1).max(LIMITS.ruleInstruction) }).strict()
 export type Rule = z.infer<typeof RuleSchema>
-export const RoleModelSchema = z.object({ provider: z.string().trim().min(1), model: z.string().trim().min(1), reasoningEffort: z.string().trim().min(1).optional() }).strict()
+const profileValue = z.string().refine(value => value.trim().length > 0)
+export const RoleModelSchema = z.object({
+  profileId: profileValue,
+  name: profileValue,
+  provider: profileValue,
+  model: profileValue.optional(),
+  modeId: profileValue.optional(),
+  thinkingOptionId: profileValue.optional(),
+  featureValues: z.record(z.string(), z.unknown()).optional(),
+}).strict()
 export type RoleModel = z.infer<typeof RoleModelSchema>
 
 export const AllowedSchema = z.object({ id: z.string().trim().min(1).max(200), name: z.string().trim().max(100).optional() }).strict()

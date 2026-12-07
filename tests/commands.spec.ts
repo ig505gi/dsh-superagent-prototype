@@ -213,3 +213,15 @@ it('stops a running command when the signal of its work aborts, or the lifetime,
   await expect(other).rejects.toThrow()
   expect(Date.now() - started).toBeLessThan(4000)
 })
+it('can cancel a failed spawn before it has a PID without signalling an unstarted process handle', async () => {
+  const controller = new AbortController(), commands = new Commands(() => deployment, {}, controller.signal)
+  const pending = commands.run(new URL('./fixtures/missing-acceptance-cli', import.meta.url).pathname, [])
+  controller.abort()
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+})
+it('cancels a successfully spawned command and reports an abort rather than a timeout', async () => {
+  const controller = new AbortController(), commands = new Commands(() => deployment, {}, controller.signal)
+  const pending = commands.run(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'])
+  setTimeout(() => { controller.abort() }, 30)
+  await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+})

@@ -1,5 +1,5 @@
 /** GitLab Source: tracks only merge requests bound to open tickets and their CI. */
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context } from '../runtime/context.ts'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { key } from '../core/index.ts'

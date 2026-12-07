@@ -1,6 +1,6 @@
 /** Executor Session tools for reading ticket context, acknowledging requests, managing threads, handing back out-of-scope triggers, and reporting status. */
 import { z } from 'zod'
-import { liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
+import { isReadOnlyInvestigation, liveTicket, type EngineForExecutor, type Ticket } from '../../core/index.ts'
 import { IM_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import { claimMr, readMr } from '../../sources/gitlab-mr.ts'
@@ -88,6 +88,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
         if (!current || !liveTicket(current)) throw new Error('Ticket ended (PR was closed or work finished); do not resume it')
+        if (isReadOnlyInvestigation(current.mandate) && args.pr_number != null) throw new Error('Read-only investigations report findings without claiming a merge request or pull request')
         const gitlab = host.github.deployment.forge.kind === 'gitlab'
         const source = gitlab ? host.gitlab : host.github
         if (gitlab && !source) throw new Error('GitLab Source context is unavailable')

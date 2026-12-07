@@ -132,6 +132,16 @@ export interface Mandate {
   scope: string
 }
 
+export const READ_ONLY_INVESTIGATION_RULE = 'read-only-investigation'
+/** Identify the dedicated read-only mandate from its recorded source admission and sole matched rule. */
+export function isReadOnlyInvestigation(mandate: Pick<Mandate, 'strength'> & Partial<Pick<Mandate, 'basis' | 'actor'>>): boolean {
+  const { basis, actor } = mandate
+  return mandate.strength === 'inferred' && actor?.source === 'paseo' && actor.id === 'operator'
+    && basis?.source === 'paseo' && basis.via === 'admission' && basis.cell === 'listedUnaddressed'
+    && !!basis.row && basis.scope?.agentId === basis.row && !basis.addressed
+    && basis.rules?.length === 1 && basis.rules[0] === READ_ONLY_INVESTIGATION_RULE
+}
+
 /** Active trigger evaluation on a thread; at most one exists per thread. */
 export interface Evaluation {
   id: string

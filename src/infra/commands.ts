@@ -4,6 +4,7 @@ import { basename } from 'node:path'
 import { promisify } from 'node:util'
 import { z } from 'zod'
 import type { Deployment } from '../deployment.ts'
+import type { OutboundMessage } from '../core/index.ts'
 
 const exec = promisify(execFile)
 const TIMEOUT_MS = 90_000
@@ -61,16 +62,26 @@ export class Commands {
    * @param resolved - returns the resolved deployment setup, or throws while setup is still pending.
    * @param environment - variables overriding `process.env` for every command (such as isolated git settings).
    */
-  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>, private readonly signal: AbortSignal) {}
+  constructor(private readonly resolved: () => Deployment, private readonly environment: Record<string, string | undefined>, private readonly signal: AbortSignal,
+    readonly paseoSend?: (message: OutboundMessage) => Promise<'sent'>) {}
   get deployment(): Deployment { return this.resolved() }
   get repository(): string { return this.deployment.repository }
-  withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal])) : this }
+  withSignal(signal?: AbortSignal): Commands { return signal ? new Commands(this.resolved, this.environment, AbortSignal.any([this.signal, signal]), this.paseoSend) : this }
   async run(program: string, args: string[], cwd?: string): Promise<string> {
+    this.signal.throwIfAborted()
+    const running = exec(program, args, { cwd, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
+      env: { ...process.env, ...this.environment, DINGTALK_CLIENT_SECRET: undefined, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
+    const child = running.child
+    // A failed spawn has no PID. Attach cancellation only after spawn, so it can never signal an unstarted process handle.
+    const abort = () => { if (child.pid && child.exitCode === null && child.signalCode === null) child.kill('SIGTERM') }
+    const spawned = () => { if (this.signal.aborted) abort(); else this.signal.addEventListener('abort', abort, { once: true }) }
+    child.once('spawn', spawned)
     try {
-      const { stdout } = await exec(program, args, { cwd, signal: this.signal, timeout: TIMEOUT_MS, maxBuffer: 16 * 1024 * 1024,
-        env: { ...process.env, ...this.environment, DINGTALK_CLIENT_SECRET: undefined, GH_PROMPT_DISABLED: '1', LARKSUITE_CLI_NO_UPDATE_NOTIFIER: '1', LARKSUITE_CLI_NO_SKILLS_NOTIFIER: '1' } })
+      const { stdout } = await running
+      this.signal.throwIfAborted()
       return stdout
-    } catch (error) { throw commandError(error, program) }
+    } catch (error) { this.signal.throwIfAborted(); throw commandError(error, program) }
+    finally { child.off('spawn', spawned); this.signal.removeEventListener('abort', abort) }
   }
   /** Runs the agent's forge CLI and parses its JSON output; callers should prefer `api`, which is restricted to the configured repository and validates output. */
   async forge<T>(args: string[]): Promise<T> { return JSON.parse(await this.run(this.deployment.forge.cli, args)) as T }

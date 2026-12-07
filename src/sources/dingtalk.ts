@@ -1,6 +1,8 @@
 /** DingTalk application bot: Stream intake and outbound group messages. */
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context } from '../runtime/context.ts'
 import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from 'dingtalk-stream'
+import { readFile } from 'node:fs/promises'
+import { isAbsolute } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { key, type OutboundMessage, type ThreadRef, type Trigger } from '../core/index.ts'
@@ -49,14 +51,27 @@ export async function receiveDingtalk(ctx: SourceContext, input: unknown): Promi
   await ctx.receive(trigger)
 }
 
-function credentials(): { clientId: string; clientSecret: string } | undefined {
-  const clientId = process.env.DINGTALK_CLIENT_ID?.trim(), clientSecret = process.env.DINGTALK_CLIENT_SECRET?.trim()
+async function readCredential(name: 'DINGTALK_CLIENT_ID' | 'DINGTALK_CLIENT_SECRET'): Promise<string | undefined> {
+  const fileName = `${name}_FILE`
+  const inline = process.env[name], file = process.env[fileName]
+  if (file === undefined) return inline?.trim()
+  if (inline !== undefined) throw new Error(`Set only one of ${name} and ${fileName}`)
+  if (!isAbsolute(file)) throw new Error(`${fileName} must be an absolute path`)
+  let value: string
+  try { value = (await readFile(file, 'utf8')).replace(/\r?\n$/, '') }
+  catch { throw new Error(`Cannot read ${fileName}`) }
+  if (!value.trim()) throw new Error(`${fileName} is empty`)
+  return value
+}
+
+async function credentials(): Promise<{ clientId: string; clientSecret: string } | undefined> {
+  const [clientId, clientSecret] = await Promise.all([readCredential('DINGTALK_CLIENT_ID'), readCredential('DINGTALK_CLIENT_SECRET')])
   return clientId && clientSecret ? { clientId, clientSecret } : undefined
 }
 
 /** Send via the application bot API so a long-running ticket does not depend on a temporary session webhook. */
 export async function sendDingtalk(_host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'> {
-  const account = credentials(), { conversationId, robotCode } = message.channel.address
+  const account = await credentials(), { conversationId, robotCode } = message.channel.address
   if (!account || !conversationId || !robotCode) throw new Error('DingTalk bot credentials or group address are unavailable')
   const request = async (url: string, body: unknown, accessToken?: string): Promise<unknown> => {
     const response = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(20_000),
@@ -98,11 +113,17 @@ export const dingtalkKind: SourceKind<DingtalkConfig> = {
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   await ctx.ready
   if (!ctx.configured()) { ctx.report(SOURCE, health('paused', 'setupPending')); return }
+  let account: Awaited<ReturnType<typeof credentials>>
+  try { account = await credentials() }
+  catch (error) {
+    if (!signal.aborted) ctx.report(SOURCE, { state: 'error', detail: (error as Error).message })
+    return
+  }
   let client: DWClient | undefined
   let processing = Promise.resolve()
   try {
     while (!signal.aborted) {
-      const config = ctx.config<DingtalkConfig>(SOURCE), account = credentials()
+      const config = ctx.config<DingtalkConfig>(SOURCE)
       if (!config || !config.groups.length || !account) {
         client?.disconnect(); client = undefined
         ctx.report(SOURCE, { state: 'paused', detail: !config ? 'DingTalk Source is off' : !account ? 'DingTalk bot credentials are not set' : 'No DingTalk groups configured' })

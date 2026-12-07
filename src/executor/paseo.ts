@@ -1,15 +1,16 @@
 /** DSH executor: manages one persistent worker session and workspace directory per ticket. */
-import type { Context } from '@deepseek-ai/cordis'
-import type { SessionId } from '@deepseek-ai/dsh-session'
-import type { Agent } from '@deepseek-ai/dsh-agent'
-import { mkdir, rmdir, stat } from 'node:fs/promises'
+import type { Context } from '../runtime/context.ts'
+import type { SessionId } from '../runtime/types.ts'
+import type { Agent } from '../runtime/types.ts'
+import { mkdir, readdir, realpath, stat } from 'node:fs/promises'
+import { retireOwned } from '../infra/retention.ts'
 import { dirname, join } from 'node:path'
 import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
-import type { Settings } from '../policy.ts'
+import { isReadOnlyInvestigation, READ_ONLY_INVESTIGATION_RULE, type Settings } from '../policy.ts'
 import type { Store } from '../app/store.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { executionRoot, type Variable } from '../app/execution-environment.ts'
@@ -18,6 +19,7 @@ import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
+import { ManagedProviderError } from '../runtime/failures.ts'
 
 const now = (): string => new Date().toISOString()
 /** Returns the worker session ID (`worker-<ticketId>`) for a ticket. */
@@ -38,7 +40,7 @@ const SLOT_WAIT_MS = 5000
 const fromPerson = (input?: TicketInput): boolean => input?.kind === 'trigger' ? !!input.human && !input.context : input?.kind === 'text'
 /**
  * Internal error thrown when a ticket's workspace prepare command fails during launch.
- * DshExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
+ * PaseoExecutor catches it to mark the ticket failed immediately rather than retrying automatically, because an existing directory counts as prepared and an automatic retry would treat whatever a failed prepare command left behind in the directory as a prepared workspace.
  */
 class PrepareFailed extends Error {}
 const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAIN', 'ENOTFOUND', 'EPIPE', 'UND_ERR', 'socket hang up', 'fetch failed',
@@ -48,6 +50,7 @@ const PASSING = new RegExp(['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EAI_AGAI
  * connection that was refused, reset, timed out, or could not resolve its host.
  */
 export function transient(error: unknown): boolean {
+  if (error instanceof ManagedProviderError) return error.retryable
   const status = (error as { status?: unknown } | undefined)?.status
   if (typeof status === 'number') return status === 408 || status === 429 || status >= 500
   const text = error instanceof Error ? `${error.name} ${error.message} ${String((error as { code?: unknown }).code ?? '')}` : String(error)
@@ -55,7 +58,7 @@ export function transient(error: unknown): boolean {
 }
 /** Appends a stable 12-character ticket ID suffix to a validated English worktree name. */
 const ticketWorktreeName = (name: string, id: string): string => `${WorktreeNameSchema.parse(name)}-${id.slice(0, 12)}`
-/** Host dependencies used by `DshExecutor`. */
+/** Host dependencies used by `PaseoExecutor`. */
 export interface ExecutorHost {
   /** DSH Cordis context: agents and their events, and the subprocess service used to run prepare commands. */
   readonly context: Context
@@ -89,6 +92,16 @@ export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: 
  * other inferred work stays limited to a small internal change, while explicit requests need no additional limit here.
  */
 export function mandateInstructions(mandate: Pick<Mandate, 'strength'> & Partial<Pick<Mandate, 'basis' | 'actor'>>): string {
+  if (mandate.basis?.rules?.includes(READ_ONLY_INVESTIGATION_RULE)) {
+    if (!isReadOnlyInvestigation(mandate)) return 'Invalid read-only investigation mandate. Stop and report dropped without taking action.'
+    return 'This ticket grants read-only investigation only. Independently verify the requested question and the source evidence. '
+      + 'Use the isolated ticket directory, GitLab GET queries or a checkout cloned inside this directory. Never use or modify a shared checkout or its index. '
+      + 'Read repository files, merge requests, pipelines, and logs within that scope. You and any managed child must not edit code, '
+      + 'configuration or external state, commit, push, rerun CI, post forge comments or implement a proposed fix. '
+      + 'Complete the initial inquiry with orchestrator_report ready and summary, without acknowledgement, pr_number or reply_to_trigger_id. '
+      + 'Only a subsequent new human question on this ticket may use its own reply_to_trigger_id. '
+      + 'A later request to implement requires a separate authorization and must be handed back, never folded into this ticket.'
+  }
   if (mandate.strength !== 'inferred') return ''
   if (mandate.basis?.source === 'paseo' && mandate.basis.via !== 'bot' && mandate.actor?.source === 'paseo'
     && mandate.actor.id === 'operator' && mandate.basis.rules?.includes('confirmed-paseo-plan')) {
@@ -108,6 +121,8 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const source = ticket.origin.triggerId
   const note = outcome.note ? `\nRouting note (not the source request): ${outcome.note}` : ''
   const ruleIds = ticket.mandate.basis.rules
+  const investigation = isReadOnlyInvestigation(ticket.mandate)
+  if (ruleIds?.includes(READ_ONLY_INVESTIGATION_RULE) && !investigation) throw new Error('Invalid read-only investigation mandate')
   const rules = settings.policy.rules.filter(rule => ruleIds?.includes(rule.id))
     .map(rule => `\n- ${rule.name} (${rule.id}): ${rule.instruction}`).join('')
   const precedence = rules ? `\nMatched rules; their procedure and communication instructions take precedence over the default acknowledgement and messaging policy for this ticket:${rules}` : ''
@@ -115,7 +130,8 @@ export function ticketExecution(ticket: Ticket, outcome: Extract<AssessmentOutco
   const assignment = ticket.mandate.strength === 'inferred' && ruleIds
     ? `Proactively accepted under ${ruleIds.join(', ')}. Scope: ${outcome.scope}.${precedence}${note}`
     : note.trim()
-  return { name, directory: join(executionRoot(settings, stateDir), name), assignment }
+  const root = investigation ? join(stateDir, 'investigations') : executionRoot(settings, stateDir)
+  return { name, directory: join(root, name), assignment }
 }
 /** Character limits for inline assignment and trigger text in worker messages; longer text is read via its resource. */
 const ASSIGNMENT_CHARS = 1500, TRIGGER_CHARS = 600
@@ -176,14 +192,14 @@ export function inputMessage(input: TicketInput, trigger?: object): string | und
 /**
  * Tracks active and starting worker sessions against the configured concurrency limit: a ticket holds a slot while its
  * worker's turn runs, while its shell jobs or subagents run after that turn ended, and while a launch or wake starts that worker.
- * DshExecutor reserves slots synchronously before awaiting launch or wake work so two starts cannot take the last slot,
+ * PaseoExecutor reserves slots synchronously before awaiting launch or wake work so two starts cannot take the last slot,
  * and allows one extra slot beyond the limit for human follow-ups (`by === 'person'`) so they never wait behind new launches.
  */
 export class WorkerSlots {
   /** Tickets currently holding a startup slot, mapped to whether the start is a launch, a wake, or a wake for a person's message. */
   private readonly starting = new Map<string, 'launch' | 'wake' | 'person'>()
   /**
-   * @param running - Returns the ticket IDs whose worker holds a slot (see `DshExecutor.running`).
+   * @param running - Returns the ticket IDs whose worker holds a slot (see `PaseoExecutor.running`).
    * @param max - Returns the configured maximum number of concurrent worker slots.
    */
   constructor(private readonly running: () => string[], private readonly max: () => number) {}
@@ -215,7 +231,7 @@ export class WorkerSlots {
  * `agent/inbox/claimed`, `session/event` and `agent/error` events on the Cordis context, and reports status transitions back to Engine.
  * Runtime, Engine, worker tools, and management routes use this class to prepare, launch, deliver to, stop, and resume ticket assignments.
  */
-export class DshExecutor implements Executor {
+export class PaseoExecutor implements Executor {
   private readonly disposers: (() => void)[] = []
   private readonly slots: WorkerSlots
   /** Transient failure counts tried so far: keyed by `assignment.id` for worker turns and `launch:<assignment.id>` for launches. */
@@ -257,6 +273,18 @@ export class DshExecutor implements Executor {
    */
   private async prepareDirectory(ticket: Ticket): Promise<void> {
     const directory = ticket.execution?.directory ?? ''
+    if (isReadOnlyInvestigation(ticket.mandate)) {
+      // An implementation prepare script may fetch or create a worktree in the shared business checkout.
+      const root = join(this.host.machine.stateDir, 'investigations')
+      const name = ticket.execution?.name
+      if (!name || name.includes('/') || name === '.' || name === '..' || directory !== join(root, name)) throw new PrepareFailed('Invalid investigation directory')
+      await mkdir(root, { recursive: true, mode: 0o700 })
+      if (await realpath(root) !== join(await realpath(this.host.machine.stateDir), 'investigations')) throw new PrepareFailed('Investigation root is not isolated')
+      await mkdir(directory, { recursive: true, mode: 0o700 })
+      if (await realpath(directory) !== join(await realpath(root), name)) throw new PrepareFailed('Investigation directory is not isolated')
+      await verifyDirectory(directory, this.host.context.subprocess, this.host.lifetime)
+      return
+    }
     await mkdir(dirname(directory), { recursive: true })
     const command = this.host.store.settings().executor.prepare.trim()
     const env = Object.fromEntries(this.host.environment(ticket).map(variable => [variable.key, variable.value]))
@@ -265,7 +293,7 @@ export class DshExecutor implements Executor {
     if (command) await runAsWorker(this.host.context.subprocess, ['sh', '-c', command], dirname(directory), signal, env)
       .catch(async (error: unknown) => {
         // Remove an empty directory left by a failed prepare command so a later retry does not treat it as already prepared.
-        await rmdir(directory).catch(() => { /* Absent, or holding what the command wrote, which the output explains. */ })
+        if (await readdir(directory).then(files => files.length === 0, () => false)) await retireOwned(directory, join(this.host.machine.stateDir, 'failed-prepares'))
         throw new PrepareFailed(`The prepare command failed: ${error instanceof Error ? error.message : String(error)}`)
       })
     await mkdir(directory, { recursive: true })
@@ -441,18 +469,20 @@ export class DshExecutor implements Executor {
     }
     const source = sourceTrigger(this.host, ticket)
     const workspace = ticket.execution?.directory ?? ''
+    const investigation = isReadOnlyInvestigation(ticket.mandate)
+    if (ticket.mandate.basis.rules?.includes(READ_ONLY_INVESTIGATION_RULE) && !investigation) throw new PrepareFailed('Invalid read-only investigation mandate')
+    if (!current()) return
+    // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
+    await this.stopped(ticket.id)
     if (!current()) return
     // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
-    if (!await stat(workspace).then(() => true, () => false)) {
+    if (investigation || !await stat(workspace).then(() => true, () => false)) {
       await this.prepareDirectory(ticket)
       if (!current()) return
     }
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)
     const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
-    if (!current()) return
-    // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
-    await this.stopped(ticket.id)
     if (!current()) return
     // A message put back for this Assignment may still wait in the Session, kept by a restart's cancel or persisted across a
     // crash, where this launch's message would take it into a step beside the copy delivered next: that copy is the only one.
@@ -537,6 +567,11 @@ export class DshExecutor implements Executor {
     for (const ticket of this.host.store.tickets.open().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       const running = runningAssignment(ticket), latest = latestAssignment(ticket)
       if (running) {
+        if (this.host.context.runtime?.binding(workerSessionId(ticket.id)).handedBack) {
+          const agent = this.host.context.agents.get(workerSessionId(ticket.id))
+          if (agent) this.handOff(ticket.id, agent)
+          continue
+        }
         // A restart within this process left DSH's Sessions, jobs and subagents running: they stop first. The inbox keeps an
         // Input that was handed over but not yet taken.
         this.host.context.agents.get(workerSessionId(ticket.id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
@@ -597,6 +632,7 @@ export class DshExecutor implements Executor {
    * collected, so none wakes the worker outside a slot, and the worker reads of each at its next turn.
    */
   private handOff(ticketId: string, agent: Agent): void {
+    this.host.context.runtime?.handoff(agent.id)
     this.track(ticketId, stopSubagents(this.host.context, agent, true))
     const left = this.left.get(ticketId) ?? { jobs: new Set<string>(), collect: new AbortController() }
     this.left.set(ticketId, left)
