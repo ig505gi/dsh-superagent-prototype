@@ -2,7 +2,7 @@
 import type { Context } from '../runtime/context.ts'
 import { open, readFile, readdir, stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
 import { key, type ChannelRef, type Trigger } from '../core/index.ts'
@@ -18,10 +18,11 @@ const ConfigSchema = z.object({ sessions: z.array(z.object({ id: z.string().rege
   .refine(items => new Set(items.map(item => item.id.toLowerCase())).size === items.length, 'Duplicate session IDs').default([]) }).strict()
 export type PaseoConfig = z.infer<typeof ConfigSchema>
 type ChatMessage = ContextMessage
+interface ResolvedSession { sessionId: string; file: string; cwd?: string }
 interface Cursor { sessionId: string; file: string; dev: number; ino: number; offset: number; discard: boolean; context: ChatMessage[] }
 const cursorKey = family<Cursor, [agentId: string]>('paseo-cursor:')
 
-/** Only Codex response messages authored by a user or a final assistant response become conversation context. */
+/** Only human messages and final assistant replies become context; Paseo system envelopes and notices are not human input. */
 export function conversationMessage(line: string): ChatMessage | undefined {
   let record: { type?: string; timestamp?: string; payload?: { type?: string; role?: string; id?: string; phase?: string;
     internal_chat_message_metadata_passthrough?: { content_item_kinds?: string[] }; content?: { type?: string; text?: string }[] } }
@@ -35,7 +36,7 @@ export function conversationMessage(line: string): ChatMessage | undefined {
   if (!user && !assistant) return
   const text = item.content.filter(part => part && typeof part === 'object' && part.type === (user ? 'input_text' : 'output_text') && typeof part.text === 'string')
     .map(part => part.text!).join('\n').trim()
-  if (!text || isPaseoNotification(text)) return
+  if (!text || isPaseoNotification(text) || user && /^<paseo-system(?:\s|>)/.test(text)) return
   return { id: item.id, from: user ? OPERATOR : 'assistant', at: record.timestamp, text, ...assistant ? { bot: true as const } : {} }
 }
 const summary = (message: ChatMessage): ChatMessage => ({ ...message, text: message.text.slice(0, CONTEXT_CHARS) })
@@ -43,7 +44,7 @@ const remember = (messages: ChatMessage[], message: ChatMessage): ChatMessage[] 
 
 /** Resolve only the selected local agent's persisted metadata, then locate its Codex rollout by native session ID. */
 export async function resolveSession(agentId: string, paseoHome = join(homedir(), '.paseo'), codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')):
-Promise<{ sessionId: string; file: string }> {
+Promise<ResolvedSession> {
   if (!UUID.test(agentId)) throw new Error('Invalid Paseo agent ID')
   const root = join(paseoHome, 'agents')
   const dirs = await readdir(root, { withFileTypes: true })
@@ -53,7 +54,7 @@ Promise<{ sessionId: string; file: string }> {
     try { await stat(file); matches.push(file) } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
   }
   if (matches.length !== 1) throw new Error(matches.length ? 'Paseo agent ID is ambiguous' : 'Paseo agent not found on this host')
-  const agent = JSON.parse(await readFile(matches[0]!, 'utf8')) as { id?: string; provider?: string; persistence?: { provider?: string; sessionId?: string } }
+  const agent = JSON.parse(await readFile(matches[0]!, 'utf8')) as { id?: string; provider?: string; cwd?: string; persistence?: { provider?: string; sessionId?: string } }
   const sessionId = agent.persistence?.sessionId
   if (agent.id !== agentId || agent.provider !== 'codex' || agent.persistence?.provider !== 'codex' || !sessionId || !UUID.test(sessionId)) {
     throw new Error('Selected Paseo agent has no local Codex session')
@@ -67,7 +68,7 @@ Promise<{ sessionId: string; file: string }> {
   }
   await walk(join(codexHome, 'sessions'), 0)
   if (files.length !== 1) throw new Error(files.length ? 'Codex session has multiple rollout files' : 'Codex rollout not found on this host')
-  return { sessionId, file: files[0]! }
+  return { sessionId, file: files[0]!, ...typeof agent.cwd === 'string' && isAbsolute(agent.cwd) ? { cwd: agent.cwd } : {} }
 }
 
 /** Read at most one bounded chunk without advancing past a partial JSONL record. */
@@ -94,15 +95,15 @@ async function initialCursor(sessionId: string, file: string): Promise<Cursor> {
 
 export const paseoChannel = (agentId: string): ChannelRef => ({ source: SOURCE, thread: `${SOURCE}:${agentId}`, address: { agentId } })
 
-export function paseoTrigger(agentId: string, message: ChatMessage, context: ChatMessage[]): Trigger {
+export function paseoTrigger(agentId: string, message: ChatMessage, context: ChatMessage[], cwd?: string): Trigger {
   return { id: key(SOURCE, agentId, message.id), source: SOURCE, threads: [{ source: SOURCE, id: `${agentId}:${message.id}` }],
     actor: { source: SOURCE, id: OPERATOR }, human: true, at: message.at, text: message.text,
-    channel: paseoChannel(agentId), meta: { agentId, messageId: message.id, context } }
+    channel: paseoChannel(agentId), meta: { agentId, messageId: message.id, context, ...cwd ? { frontdeskCwd: cwd } : {} } }
 }
 
 /** Only numbered answers join an existing ticket; ordinary conversation still follows the configured policy. */
-export async function receivePaseo(ctx: SourceContext, agentId: string, message: ChatMessage, context: ChatMessage[]): Promise<void> {
-  const trigger = paseoTrigger(agentId, message, context)
+export async function receivePaseo(ctx: SourceContext, agentId: string, message: ChatMessage, context: ChatMessage[], cwd?: string): Promise<void> {
+  const trigger = paseoTrigger(agentId, message, context, cwd)
   const reply = /^(?:回复工单|回答工单|reply\s+ticket)\s*[:：#]?\s*([a-f0-9]{8,32})\s*[:：]\s*(\S[\s\S]*)$/i.exec(message.text)
   if (!reply && !/^(?:回复工单|回答工单|reply\s+ticket)/i.test(message.text)) {
     await ctx.receive(trigger)
@@ -142,7 +143,7 @@ export function notifyPaseoQuestions(ctx: SourceContext): void {
 }
 
 /** Consume only complete lines, committing each offset after receive; a replay is harmless because Trigger IDs are stable. */
-export async function pollSession(ctx: SourceContext, agentId: string, resolved: { sessionId: string; file: string }): Promise<void> {
+export async function pollSession(ctx: SourceContext, agentId: string, resolved: ResolvedSession): Promise<void> {
   const stored = ctx.state.get(cursorKey(agentId))
   if (!stored || stored.sessionId !== resolved.sessionId || stored.file !== resolved.file) {
     ctx.state.set(cursorKey(agentId), await initialCursor(resolved.sessionId, resolved.file))
@@ -169,7 +170,7 @@ export async function pollSession(ctx: SourceContext, agentId: string, resolved:
       const message = conversationMessage(line)
       if (message) {
         if (!message.bot) {
-          await receivePaseo(ctx, agentId, message, cursor.context)
+          await receivePaseo(ctx, agentId, message, cursor.context, resolved.cwd)
         }
         next.context = remember(cursor.context, message)
       }
@@ -211,7 +212,7 @@ export const paseoKind: SourceKind<PaseoConfig> = {
 
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   await ctx.ready
-  const active = new Set<string>(), resolved = new Map<string, { value: { sessionId: string; file: string }; at: number }>()
+  const active = new Set<string>(), resolved = new Map<string, { value: ResolvedSession; at: number }>()
   while (!signal.aborted) {
     const config = ctx.config<PaseoConfig>(SOURCE), sessions = config?.sessions ?? []
     for (const stored of ctx.state.keys(cursorKey)) {

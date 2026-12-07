@@ -4,6 +4,8 @@ This server-only example targets Paseo 0.17.4. It contributes one `agent.open.be
 
 The two rows in `config.example.json` describe the metric-service and vion-platform frontdesks recorded on December 2, 2026. Reconfirm all three identity fields on the intended daemon before deployment. The source configuration includes no fallback target, and additional or changed tuples require review. The canonical `../../prompts/frontdesk.md` is the only authored role. Each approved configuration pins its raw UTF-8 SHA-256 and configuration format version.
 
+The current role receives human messages and displays dispatcher notices. Its instructions prohibit frontdesk tool use and independent substantive answers while preserving the existing agent and its permissions. Deploy the matching Superagent orchestrator prompt and reply changes together with the new role. The December 2 acceptance records below describe the earlier role that answered questions itself; a new role requires a new reviewed manifest and acceptance run.
+
 ## Local preparation
 
 Use Node.js 22.19+ or 24+. The example's pinned development dependencies are independent of the application's 0.15.0 SDK. From this directory:
@@ -35,28 +37,28 @@ The generated `server/deployment.json` contains the reviewed configuration and e
 
 1. Confirm the intended host's Paseo version matches the manifest and its Codex app server is at least 0.121.0. Record the two agents' current native thread IDs, provider/model/mode including Plan mode, source/admission bindings, instruction receipts and existing Paseo-supplied instruction parts. Check an unrelated agent in the same project as a control. Account for active turns and work in progress before choosing a deployment window.
 2. Review the candidate and record the daemon's current plugin catalog, including bundled plugins, using `paseo --host "$target" plugin ls` and the host's Plugins settings. Record the presence and value of the root `pluginsEnabled` field in the daemon's `config.json`; a missing field means `false`. The December 2 production reconnaissance recorded an absent root field and no user-installed plugins. Reconfirm both before requesting approval. The isolated 0.17.4 validation loaded multiple plugins shipped with Paseo even with no user-installed entries. Enabling the global switch can start these bundled plugins as well as other configured, enabled plugins. Plugins are trusted, unsandboxed code with the daemon user's access. The user's approval must explicitly cover the global switch and its effects on other plugins and open agents.
-3. Plan a new-directory deployment. For this candidate the proposed fixed path on the target daemon host is `/home/ians-agent/.local/share/superagent/frontdesk-prompt-plugin/10c534b62d90`, using the first 12 characters of the four-file manifest's SHA-256. The path's remote occupancy has yet to be checked. Before enabling plugins, transferring files or installing, confirm that the `superagent-frontdesk` runtime ID is vacant in the recorded catalog and run this read-only check on the daemon host:
+3. Plan a new-directory deployment using the first 12 characters of the new four-file manifest's SHA-256. Record the existing `superagent-frontdesk` entry and preserve its directory for rollback if this is an update. Before transferring the new files, check that the reviewed destination path is vacant on the daemon host:
 
    ```sh
-   approved_dir=/home/ians-agent/.local/share/superagent/frontdesk-prompt-plugin/10c534b62d90
+   approved_dir=/absolute/path/to/new-reviewed-deployment
    test ! -e "$approved_dir" && test ! -L "$approved_dir"
    ```
 
-   If either the ID or the path is occupied, stop and obtain approval for a revised deployment plan. After approval, create the new directory and its `server/` subdirectory on that host. Transfer only the four reviewed runtime files listed above, preserving their relative paths. The remote CLI reads the directory on the daemon host and never uploads the local candidate. Keep the approved `review-candidate.sha256` manifest outside the plugin directory. After transfer, run the following on the daemon host with `approved_manifest` set to the absolute path of that transferred manifest:
+   After approval, create the new directory and its `server/` subdirectory on that host. Transfer only the four reviewed runtime files listed above, preserving their relative paths. The remote CLI reads the directory on the daemon host and never uploads the local candidate. Keep the approved `review-candidate.sha256` manifest outside the plugin directory. After transfer, run the following on the daemon host with `approved_manifest` and `approved_manifest_digest` set to the reviewed manifest's path and SHA-256:
 
    ```sh
    approved_manifest=/absolute/path/to/review-candidate.sha256
-   printf '%s  %s\n' '10c534b62d90c518f37318503bf9bdb0a483378275508bb63f44e7080d7e2ef2' "$approved_manifest" | sha256sum --strict --check -
+   printf '%s  %s\n' "$approved_manifest_digest" "$approved_manifest" | sha256sum --strict --check -
    (cd "$approved_dir" && sha256sum --strict --check "$approved_manifest")
    (cd "$approved_dir" && find . -mindepth 1 -print | LC_ALL=C sort)
    (cd "$approved_dir" && find . -type l -print)
    ```
 
    Require the approved manifest and all four individual files to report `OK`, with exactly the four listed files and the `server/` directory, and no symlinks. Install only this verified standalone directory. The repository source directory contains the deliberately unprepared `server/deployment.json` value `null` and must never be installed directly.
-4. If the global switch is disabled, obtain specific authorization to enable it. After approval, enable it in the intended host's settings, or change only that root field on the daemon host and use `paseo --host "$target" reload --json`. Check `appliedPaths` for `pluginsEnabled`, or reread the field and confirm the effective plugin catalog if it was already applied. Compare the catalog before and immediately after enabling, including the bundled plugin IDs and their status. Resolve any unexpected activation or failure before proceeding. With the target daemon and runtime ID explicitly selected, install from the same verified absolute daemon-host path. Do not restart the daemon.
+4. If the global switch is disabled, obtain specific authorization to enable it. After approval, enable it in the intended host's settings, or change only that root field on the daemon host and use `paseo --host "$target" reload --json`. Check `appliedPaths` for `pluginsEnabled`, or reread the field and confirm the effective plugin catalog if it was already applied. Compare the catalog before and immediately after enabling, including the bundled plugin IDs and their status. Resolve any unexpected activation or failure before proceeding. With the target daemon and runtime ID explicitly selected, use the installed version's supported plugin update or install procedure from the verified absolute daemon-host path. The following commands illustrate a fresh installation with a vacant plugin ID.
 
    ```sh
-   approved_dir=/home/ians-agent/.local/share/superagent/frontdesk-prompt-plugin/10c534b62d90
+   approved_dir=/absolute/path/to/new-reviewed-deployment
    paseo --host "$target" plugin ls
    paseo --host "$target" plugin install "$approved_dir" --id superagent-frontdesk
    paseo --host "$target" plugin ls superagent-frontdesk
@@ -94,7 +96,7 @@ Before another approved rollout, account for the dispatchers' idle session refre
 
 ## December 2, 2026 ordered activation acceptance
 
-**Current production state: enabled.** On ians-agent-server (Paseo 0.17.4), the approved `superagent-frontdesk` plugin is running and the root `pluginsEnabled` switch is true. The reviewed four-file candidate, four original agent/native identities, both private launcher repairs, existing records, and source/policy/settings configuration were preserved. Both services remain healthy.
+**Production state at the December 2 acceptance: enabled.** On ians-agent-server (Paseo 0.17.4), the approved `superagent-frontdesk` plugin was running and the root `pluginsEnabled` switch was true. The reviewed four-file candidate, four original agent/native identities, both private launcher repairs, existing records, and source/policy/settings configuration were preserved. Both services were healthy at acceptance.
 
 The successful deployment sequence was global switch reload and plugin enable, then one official idle `agent reload` for each original dispatcher. Wait for the official reload acknowledgement, a new app-server PID with both private routing arguments, and a fresh idle event reflected in the application's runtime binding. The installed 0.17.4 success path awaits closing/draining and persisting the old session before registering the new one; its public update stream does not broadcast the intermediate closed snapshot. The vion reload additionally recorded the old process exit and persisted closed-to-idle transitions.
 

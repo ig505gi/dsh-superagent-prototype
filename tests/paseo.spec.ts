@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, key, type Candidate, type OutboundMessage, type ReceiveResult, type Trigger } from '../src/core/index.ts'
 import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
 import { apply, conversationMessage, notifyPaseoQuestions, paseoChannel, paseoKind, pollSession, receivePaseo, resolveSession } from '../src/sources/paseo.ts'
+import { paseoNotification } from '../src/sources/paseo-channel.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { triggerMessage } from '../src/executor/paseo.ts'
@@ -136,10 +137,10 @@ describe('Paseo ticket questions and answers', () => {
 })
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), 'dsh-paseo-test-'))
-  const paseo = join(root, '.paseo'), codex = join(root, '.codex')
+  const paseo = join(root, '.paseo'), codex = join(root, '.codex'), checkout = join(root, 'workspace')
   await mkdir(join(paseo, 'agents', 'project'), { recursive: true })
   await mkdir(join(codex, 'sessions', '2026', '11', '06'), { recursive: true })
-  await writeFile(join(paseo, 'agents', 'project', `${agentId}.json`), JSON.stringify({ id: agentId, provider: 'codex',
+  await writeFile(join(paseo, 'agents', 'project', `${agentId}.json`), JSON.stringify({ id: agentId, provider: 'codex', cwd: checkout,
     persistence: { provider: 'codex', sessionId } }))
   const file = join(codex, 'sessions', '2026', '11', '06', `rollout-2026-11-06T14-59-55-${sessionId}.jsonl`)
   await writeFile(file, `${record('user', 'old', 'old conversation')}\n${record('assistant', 'old-answer', 'the previous answer')}\n`)
@@ -151,7 +152,7 @@ async function fixture() {
     ready: Promise.resolve(), configured: () => true, report: vi.fn(),
     config: () => selected ? { sessions: [{ id: agentId }] } : { sessions: [] }, receive,
     tickets: { open: () => [] } } as unknown as SourceContext
-  return { root, paseo, codex, file, state, received, receive, ctx, deselect: () => { selected = false } }
+  return { root, paseo, codex, checkout, file, state, received, receive, ctx, deselect: () => { selected = false } }
 }
 
 describe('Paseo Codex intake', () => {
@@ -172,7 +173,7 @@ describe('Paseo Codex intake', () => {
   })
   it('resolves only a selected Codex agent and rejects other providers', async () => {
     const f = await fixture()
-    expect(await resolveSession(agentId, f.paseo, f.codex)).toEqual({ sessionId, file: f.file })
+    expect(await resolveSession(agentId, f.paseo, f.codex)).toEqual({ sessionId, file: f.file, cwd: f.checkout })
     await writeFile(join(f.paseo, 'agents', 'project', `${agentId}.json`), JSON.stringify({ id: agentId, provider: 'pi' }))
     await expect(resolveSession(agentId, f.paseo, f.codex)).rejects.toThrow('no local Codex session')
     await expect(resolveSession('../bad', f.paseo, f.codex)).rejects.toThrow('Invalid Paseo agent ID')
@@ -197,7 +198,7 @@ describe('Paseo Codex intake', () => {
     await pollSession(f.ctx, agentId, resolved)
     expect(f.received).toHaveLength(1)
     expect(f.received[0]).toMatchObject({ id: key('paseo', agentId, 'new'), human: true, text: 'Please implement the agreed change',
-      meta: { agentId, messageId: 'new', context: [{ id: 'old' }, { id: 'old-answer', bot: true }] } })
+      meta: { agentId, messageId: 'new', frontdeskCwd: f.checkout, context: [{ id: 'old' }, { id: 'old-answer', bot: true }] } })
     expect(f.received[0]!.addressed).toBeUndefined()
     expect(f.received[0]!.channel).toEqual(paseoChannel(agentId))
     expect(triggerMessage(f.received[0]!, {})).toMatchObject({ reply_available: true, conversation: [{ id: 'old' }, { id: 'old-answer' }] })
@@ -205,6 +206,22 @@ describe('Paseo Codex intake', () => {
     expect(context.messages.map(message => message.id)).toEqual(['old', 'old-answer', 'new'])
     expect(await paseoKind.threadContext!.read({} as never, f.received[0]!, 'parent', undefined, { sessions: [{ id: agentId }] }))
       .toMatchObject({ messages: [], status: 'not_available' })
+  })
+
+  it('retains the displayed backend answer for the next human message without reingesting notices or agent messages', async () => {
+    const f = await fixture(), resolved = await resolveSession(agentId, f.paseo, f.codex)
+    await pollSession(f.ctx, agentId, resolved)
+    const answer = '当前分支是 develop，是否需要切换到 main？'
+    const notice = paseoNotification({ id: 'direct-answer', channel: paseoChannel(agentId), kind: 'reply', text: answer })
+    const internal = '<paseo-system version="1" kind="agent-message" source-agent-id="other-agent">\nInternal context only\n</paseo-system>'
+    await appendFile(f.file, [record('user', 'notice', notice), record('assistant', 'displayed', answer),
+      record('user', 'agent-message', internal), record('user', 'confirm', '切回 main')].join('\n') + '\n')
+    await pollSession(f.ctx, agentId, resolved)
+    await pollSession(f.ctx, agentId, resolved)
+    expect(f.received.map(trigger => trigger.text)).toEqual(['切回 main'])
+    expect(f.received[0]!.meta.context).toEqual(expect.arrayContaining([{ id: 'displayed', from: 'assistant', at, text: answer, bot: true }]))
+    expect(JSON.stringify(f.received[0]!.meta.context)).not.toContain('Internal context only')
+    expect(JSON.stringify(f.received[0]!.meta.context)).not.toContain('[dsh-superagent-notification:')
   })
 
   it('waits for a complete line, resumes after receive failure, and stops after deselection', async () => {

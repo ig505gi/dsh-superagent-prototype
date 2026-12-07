@@ -85,11 +85,18 @@ export class Replies extends EnginePart {
     // Attention replies must match the ticket's currently open question text.
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
-    const id = investigationResult ? key('investigation-result', ticket!.id)
+    const directPaseoAnswer = request.purpose === 'answer' && trigger?.source === 'paseo' && !ticket
+    let id = investigationResult ? key('investigation-result', ticket!.id)
       : attention ? key('attention-reply', attention.id) : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
+    if (directPaseoAnswer) {
+      // Keep one direct frontdesk answer per human message across retries, including rephrased model replies.
+      // Preserve a matching receipt written by an older version as well.
+      const stable = key('paseo-answer', trigger!.id)
+      if (this.options.outbox.status(stable) !== undefined || this.options.outbox.status(id) === undefined) id = stable
+    }
     const existing = this.options.outbox.status(id)
-    // The initial investigation has exactly one durable user-facing result, even when the router rephrases it.
-    if (investigationResult && existing) return { id, status: existing, reused: true }
+    // These responses have one durable user-facing result, even when the router rephrases it.
+    if ((investigationResult || directPaseoAnswer) && existing) return { id, status: existing, reused: true }
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
     if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
     const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined

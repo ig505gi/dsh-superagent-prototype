@@ -460,6 +460,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/feishu-read.spec.ts` | Feishu and GitHub reads |
 | `tests/followups.spec.ts` | A person's follow-up on a Ticket's Thread: its notice to the main Session, the tools that act on it, what a burst costs; a worker's hand-back and context follow, and the main Session's note |
+| `tests/frontdesk.spec.ts` | The dispatcher prompt's guarded main-branch sync against local Git repositories |
 | `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/gitlab-api.spec.ts` | The `glab api` calls, and GitLab links, senders and triggers |
 | `tests/gitlab-dingtalk.spec.ts` | DingTalk intake and questions, GitLab MR binding, pipeline changes and merge notices on in-memory repositories |
@@ -490,9 +491,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/prompt-config.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
 | `tests/queue.spec.ts` | The Runtime's work through the effect queue, and what earlier versions stored |
+| `tests/read-only-investigation.spec.ts` | Inferred read-only investigation admission, configured Source scope and its bounded mandate |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
 | `tests/retry-health.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/role-models.spec.ts` | Paseo Profile lookup across Pi and Codex and provider availability |
+| `tests/router-magpie.spec.ts` | Per-instance opt-in Codex launcher configuration and model routing isolation |
 | `tests/runtime-adapter.spec.ts` | Real adapter HTTP/SQLite contracts with an injected daemon transport |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/runtime-envelope.spec.ts` | Standalone runtime envelope.spec validation |

@@ -182,6 +182,44 @@ it('runs prepare commands in the background, side by side, while accepts, intake
   expect(h.runtime.store.tickets.list().map(ticket => ticket.assignments.at(-1)!.state)).toEqual(['running', 'running'])
 })
 
+it('returns direct frontdesk answers after an ignore decision, once even if the dispatcher retries with new wording', async () => {
+  const receiver = 'aeadfb63-9742-4abc-a9f8-649fafcc58d4'
+  const second = '6dbb8c45-832d-46f9-8a7d-d765990380c1'
+  const settings = h.runtime.store.settings(), send = vi.fn(async () => 'sent' as const)
+  h.runtime.sources.register({ ...paseoKind, channel: { ...paseoKind.channel!, send } })
+  h.runtime.store.saveSettings({ ...settings,
+    sources: { ...settings.sources, paseo: { enabled: true, config: { sessions: [{ id: receiver }, { id: second }] } } },
+    policy: { ...settings.policy, sources: { ...settings.policy.sources,
+      paseo: { allowed: [{ id: 'operator' }], admission: { [receiver]: { listedUnaddressed: 'inferred' }, [second]: { listedUnaddressed: 'inferred' } } } } } })
+  const trigger = paseoTrigger(receiver, { id: 'frontdesk-question', from: 'operator', at: '2026-12-07T09:04:48Z',
+    text: '什么是同比？' }, [], join(h.directory, 'checkout'))
+  expect(h.runtime.receive(trigger)).toBe('stored')
+  await h.runtime.idle()
+  expect(h.relays(h.runtime.masterId).find(item => item.kind === 'candidate' && item.trigger_id === trigger.id)).toMatchObject({
+    frontdesk_cwd: join(h.directory, 'checkout'), reply_available: true, next_action: expect.stringContaining('orchestrator_reply purpose=answer'),
+  })
+  await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'ignore', trigger_id: trigger.id, reason: 'Concept explanation; no ticket' }] })
+  const text = '同比是与去年同期比较。'
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: trigger.id, text })).toMatchObject({ status: 'sent' })
+  await h.runtime.idle()
+  const id = key('paseo-answer', trigger.id)
+  expect(h.runtime.store.receipts.get(id)).toMatchObject({ status: 'sent', text, channel: trigger.channel })
+  expect(h.runtime.store.tickets.list()).toHaveLength(0)
+  await h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: trigger.id, text: '比较去年的同一时期。' })
+  await h.runtime.idle()
+  expect(send).toHaveBeenCalledTimes(1)
+
+  const reopened = new Store(join(h.directory, 'orchestrator.sqlite'))
+  try {
+    const scope = { scope: () => ({ listened: true as const, observed: true }) }, unexpectedSend = vi.fn()
+    const engine = new Engine({ repo: reopened, scope, policy: () => settingsPolicy(reopened.settings(), scope),
+      assessor: { request: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
+      outbox: { status: replyId => reopened.receipts.get(replyId)?.status, send: unexpectedSend, withdraw: vi.fn() } })
+    expect(engine.reply({ purpose: 'answer', triggerId: trigger.id, text: 'Another answer after restart' })).toMatchObject({ id, status: 'sent', reused: true })
+    expect(unexpectedSend).not.toHaveBeenCalled()
+  } finally { reopened.close() }
+})
+
 it('launches a trusted read-only investigation in the state-owned directory without running the configured implementation prepare', async () => {
   const receiver = '5a63b5aa-f624-4ea0-9476-7c9b718356dd'
   const settings = h.runtime.store.settings()
