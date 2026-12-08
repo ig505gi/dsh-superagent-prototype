@@ -38,8 +38,8 @@ Shutdown cancels turns, waits for passes, effects and agents, restores the proce
 | --- | --- | --- |
 | Setup | `src/app/setup.ts` | Resolves the repository and the accounts by probing their CLIs the way worker shells run them, writes and applies the workers' environment and command shims, and keeps the setup problems; Settings checks a changed account through it, and restarts through it, which runs setup again |
 | Passes | `src/app/passes.ts` | One pass at a time, every two seconds and whenever a command asks: the due effects, then `Engine.evaluateDue`; a Source's Trigger reaches the Engine through it |
-| Outbox | `src/app/outbox.ts` | The Engine's `Outbox` port, and the only writer of the receipts: `send` keeps a message's receipt and queues its `reply` effect in one transaction, and the effect's handler sends it through `SourceRegistry.send`; a message waits while its Source is off, and is dropped when the conversation is gone or not listened to |
-| Notices | `src/app/notices.ts` | Converts domain events and worker activity into main-Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions immediately, keeps ordinary progress on its Ticket, and relays other reports; `followupRelay` names the Tickets that own a human follow-up. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
+| Outbox | `src/app/outbox.ts` | The Engine's `Outbox` port, and the only writer of the receipts: `send` keeps a message's receipt and queues its `reply` effect in one transaction, and the effect's handler sends it through `SourceRegistry.send`; a supported message waits while its Source is off, and is dropped when the conversation or its attachments permanently become unavailable |
+| Notices | `src/app/notices.ts` | Converts domain events and worker activity into main-Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions, reports with images and results, while ordinary progress stays on its Ticket; `followupRelay` names the Tickets that own a human follow-up. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
 
 ### Engine
 
@@ -156,7 +156,7 @@ Its interfaces are grouped by purpose:
 - **Read queries:** `read` serves views, tools and Source polls through methods such as `threadTriggers`, `triggerStats`, `search` and `droppedReplies`. These methods never write.
 - **Source metadata:** `threads.describe` and `threads.patchMeta` update Source-owned Thread metadata.
 - **Settings:** `settings`, `saveSettings`, `blockRevision` and `settingsHistory`. Settings and prompts use numbered `Versions` (`src/app/versions.ts`).
-- **Outbox receipts:** `replyStatus` and `receipts`, written only by Outbox. Receipt operations are `get`, `waiting`, `behind`, `add`, `settle` and `withdraw`. `behind` checks whether an earlier message for the same Ticket and conversation is waiting with fewer than three failures. A withdrawn message settles with `channelGone` or `channelIgnored`. Read queries expose failed and dropped replies through `failingReplies`, `droppedReplies` and `droppedSince`.
+- **Outbox receipts:** `replyStatus` and `receipts`, written only by Outbox. Receipt operations include `get`, `waiting`, `behind`, `add`, `settle` and `withdraw`; answer lookups include receipt attachment variants. `behind` checks whether an earlier message for the same Ticket and conversation is waiting with fewer than three failures. Drop reasons include `channelGone`, `channelIgnored` and `attachmentUnsupported`. A send that settles after withdrawal preserves the original message and attachment references. Read queries expose failed and dropped replies through `failingReplies`, `droppedReplies` and `droppedSince`.
 - **Typed key-value records:** `get`, `set`, `delete` and `keys`, using entries from `KV`.
 
 `afterCommit` runs an action only after the transaction commits, never after rollback. Runtime reads records in their stored shape; versioned migrations convert older supported records at startup.
@@ -297,6 +297,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/admission.ts` | The admission table's values, each cell's options and defaults, shared with the panel |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
+| `src/app/attachment-retention.ts` | Active attachment references and explicit recoverable retirement of expired, unreferenced images |
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
@@ -310,6 +311,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
+| `src/app/report-attachments.ts` | Sandbox and batch validation for worker screenshots, plus path-free report image projections |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves a selected Paseo Agent Profile from the running daemon before saving it |
@@ -325,6 +327,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
+| `src/app/trigger-media.ts` | Stored image and quoted-message projections, with trigger-scoped read references |
 | `src/app/versions.ts` | `Versions`: a record kept as numbered snapshots with a pointer to the current one, for the settings and the prompts |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
@@ -382,7 +385,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
 | `src/infra/health.ts` | The `HealthBoard`, every part's health entry, each claimed by its one writer |
-| `src/infra/paths.ts` | The package's root, where packaged files are |
+| `src/infra/image.ts` | Supported image magic, extensions and native message image limits |
+| `src/infra/paths.ts` | Packaged asset paths and realpath-based directory containment |
 | `src/infra/retention.ts` | Recoverable retirement of owned generated files |
 | `src/infra/text.ts` | Word counts and the chat message limit, `fill` and `sameName` |
 | `src/kv.ts` | `KV`: every family of `kv` records with its key, its value's type and its owner, and the `Key` and `Family` types the Store and `SourceContext.state` take |
@@ -413,7 +417,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
 | `src/sources/dingtalk.ts` | DingTalk Stream connection, group scope and outbound application-bot messages |
-| `src/sources/dingtalk-trigger.ts` | Group mention normalization, sender-scoped conversation context and numbered ticket answers |
+| `src/sources/dingtalk-context.ts` | Bounded same-group history and confirmed direct reply projections |
+| `src/sources/dingtalk-media.ts` | Shared v1.0 OAuth token cache, bounded inbound downloads, outbound media uploads and cached media IDs |
+| `src/sources/dingtalk-message.ts` | Defensive parsing of text, picture, rich-text and quoted-message variants |
+| `src/sources/dingtalk-trigger.ts` | Group mention normalization, received group context, images and numbered ticket answers |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |
@@ -443,6 +450,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/admission-context.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
+| `tests/attachment-retention.spec.ts` | Reference-safe retirement across the two state ledgers and pending effects |
 | `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/bundle-patch.spec.ts` | Managed role surfaces and denied scheduling/delegation/document entry points |
 | `tests/cache.spec.ts` | `TextCache` |
@@ -454,6 +462,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/deployment.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |
+| `tests/dingtalk-media.spec.ts` | DingTalk token reuse, image magic, transport safety and inbound limits |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 | `tests/draft.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
@@ -464,7 +473,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/frontdesk.spec.ts` | The dispatcher prompt's guarded main-branch sync against local Git repositories |
 | `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/gitlab-api.spec.ts` | The `glab api` calls, and GitLab links, senders and triggers |
-| `tests/gitlab-dingtalk.spec.ts` | DingTalk intake and questions, GitLab MR binding, pipeline changes and merge notices on in-memory repositories |
+| `tests/gitlab-dingtalk.spec.ts` | DingTalk intake, questions, atomic group image sends and media cache; GitLab MR binding, pipeline changes and merge notices |
 | `tests/gitlab-trigger.spec.ts` | The `glab api` calls, and GitLab links, senders and triggers |
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
@@ -494,6 +503,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/queue.spec.ts` | The Runtime's work through the effect queue, and what earlier versions stored |
 | `tests/read-only-investigation.spec.ts` | Inferred read-only investigation admission, configured Source scope and its bounded mandate |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |
+| `tests/reply-attachments.spec.ts` | Outbound attachment ownership, channel support, existence checks and receipt deduplication |
+| `tests/report-attachments.spec.ts` | Screenshot sandbox, atomic report validation, native relays and ticket-scoped image reads |
+| `tests/resources-images.spec.ts` | Stored image and group history resources, their role permissions and projections |
 | `tests/retry-health.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/role-models.spec.ts` | Paseo Profile lookup across Pi and Codex and provider availability |
 | `tests/router-magpie.spec.ts` | Per-instance opt-in Codex launcher configuration and model routing isolation |
@@ -501,12 +513,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/runtime-envelope.spec.ts` | Standalone runtime envelope.spec validation |
 | `tests/runtime-failures.spec.ts` | Standalone runtime failures.spec validation |
+| `tests/runtime-images.spec.ts` | Native image delivery, on-demand reads, image limits, fallback and durable recovery |
 | `tests/runtime-jobs.spec.ts` | Standalone runtime jobs.spec validation |
 | `tests/runtime-notices.spec.ts` | Current notice replacement, independent receipts, in-flight ACK isolation and restart selection |
 | `tests/runtime-process.spec.ts` | Standalone runtime process.spec validation |
 | `tests/runtime-review.spec.ts` | Standalone runtime review.spec validation |
 | `tests/runtime-snapshot.spec.ts` | Application snapshots and their length and digest checks |
-| `tests/runtime-tool-cli.spec.ts` | Executable bridge, JSON over arguments or stdin, resource content and refusals |
+| `tests/runtime-tool-cli.spec.ts` | Executable bridge, JSON over arguments or stdin, resource content, refusals and private image files |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
 | `tests/server-auth.spec.ts` | Standalone server auth.spec validation |
 | `tests/server-config.spec.ts` | Standalone server config.spec validation |
@@ -577,7 +590,7 @@ The main Session has 14 application tools:
 | Communicate and unsubscribe | `orchestrator_reply`, `orchestrator_thread_unsubscribe` |
 | Configure | `orchestrator_settings_save`, `orchestrator_policy_sync`, `orchestrator_prompts_save` |
 
-`orchestrator_route` accepts 1–20 decisions in order. Each accept, attach, stop or ignore runs as a separate Engine command. It also permits ignoring an inferred candidate directly from its card. `orchestrator_ticket_note` sends a fact as context, not authority.
+`orchestrator_route` accepts 1–20 decisions in order. Each accept, attach, stop or ignore runs as a separate Engine command. It also permits ignoring an inferred candidate directly from its card. `orchestrator_ticket_note` sends a fact as context, not authority. `orchestrator_reply` accepts up to six optional `attachment_ids` alongside the reply text.
 
 Settings saves select `policy`, `eval`, `executor`, `pause`, or `source`; the last also names its Source id. A prompt save with `preview: true` composes text without saving.
 
@@ -599,7 +612,7 @@ Each Executor has six application tools:
 | --- | --- |
 | `orchestrator_read` | Read resources available to its own Ticket |
 | `orchestrator_ack` | Acknowledge a request |
-| `orchestrator_report` | Report progress or an outcome, binding a pull request under the pull-request rules |
+| `orchestrator_report` | Report progress or an outcome, binding a pull request under the pull-request rules; optional `screenshots` names images within the worker's ticket workspace |
 | `orchestrator_thread_unrelated` | Drop an unrelated attached Thread, hand back its owned follow-ups and tell the main Session why |
 | `orchestrator_thread_follow` | Subscribe to a related Thread for context and tell the main Session |
 | `orchestrator_trigger_handback` | Hand back a message once, with a reason carried by its candidate |
@@ -633,8 +646,11 @@ Ticket cards use the closed `TICKET_STATES` set from `src/app/cards.ts`: an open
 | `tickets`, `triggers`, `threads`, `decisions` | Paged lists as `{items, next_offset}`; activity lists put newest first |
 | `decision/<id>` | One Decision |
 | `thread/<key>` | Label, Tickets, recent Decisions and a page of Triggers |
-| `trigger/<id>` | Message text, replied-to Trigger and neighboring messages, excluding CI runs |
-| `ticket/<id>` | Related ids, source-batch Triggers, Threads, and first pages of Assignments and Inputs |
+| `trigger/<id>` | Message text, received and quoted image references, replied-to Trigger and neighboring messages, excluding CI runs |
+| `trigger/<id>/image/<attachment id>` | One received image with reference metadata and a native image content block |
+| `dingtalk/<trigger id>/history` | Earlier messages received by the same bot and group, including confirmed direct answers (main Session) |
+| `ticket/<id>` | Related ids, source-batch Triggers, Threads, report attachment references, and first pages of Assignments and Inputs |
+| `ticket/<id>/attachment/<attachment id>` | One stored report image, authorized for the main Session or this Ticket's worker |
 | Ticket subresources | `/assignments`, `/inputs`, `/assignment`, `/result`, `/report/<assignment id>`, `/transcript`, `/message/<n>`, `/input/<id>` |
 | `settings`, `settings/<block>` | Revisions and summaries, or a complete block ready to save |
 | `prompts`, `prompts/<revision>`, `prompts/current`, `prompts/defaults`, `prompt-preview/<id>` | Prompt configurations and composed text |
@@ -663,12 +679,24 @@ These messages are steered into the main Session's turn:
 | --- | --- |
 | Candidate | Batch Trigger cards, Thread, `related_tickets`, `tickets_total`, `delivered_to`, referenced Tickets from Issue/PR links, `handed_back` reasons and the next action |
 | `follow_up` | One message as its Executor sees it, `replies_to`, receiving Tickets, and the reminder that Executors decide it while the main Session may only stop work |
-| `worker_report` | Ticket card, originating Trigger, state and summary up to 600 characters; `chars` and a read pointer when truncated |
-| `worker_attention` | Ticket card carrying the question |
+| `worker_report` | Ticket card, originating Trigger, state and summary up to 600 characters; `chars` and a read pointer when truncated, plus any report attachments |
+| `worker_attention` | Ticket card carrying the question and any report attachments |
 
 Other notices are injected without waking the main Session: `ticket_ended`, `settings_saved`, prompt saves, Trigger requeues, dropped Subscriptions and context follows. A settings notice names the block, changed paths and `read: settings/<block>`. The main Session receives no redundant notice for a save, requeue, unsubscribe or attach it performed itself.
 
 Workers receive assignments and Inputs inline. The first message includes the title, up to 1,500 characters of assignment text and the source Trigger card. Inputs carry a Trigger card with up to 600 characters and `replies_to`, or plain Input text. Read pointers appear only for truncated content.
+
+### Image attachments
+
+`PaseoRuntime` provides the shared attachment service before `Runtime` is constructed. The Source and outbox adapters use that same service. Image files stay in `stateDir/attachments` under generated IDs. Triggers, report records, relays and outbox receipts retain only `StoredImageRef` metadata and IDs.
+
+A worker supplies `screenshots` as relative paths under its bound workspace, with the ticket's recorded directory as a fallback. The whole batch is checked before storing any validated image. Absolute paths, parent traversal, symlinks escaping the workspace, non-regular files, unknown image magic, more than six files, or sizes above 10 MB per file and 20 MB per report are refused. The report and relay commit together. The main Session receives native images within four images, 4 MB per image and 8 MB total; all report images have `attachment_id`, `media_type`, `name`, `bytes` and a scoped read pointer. The image resource omits server paths. Workers can read only their own ticket's report attachments.
+
+Before queuing a reply, the domain checks the requested attachment count, ownership, allowed channel media types and file existence. A result may use its ticket's reports; an answer may additionally use the addressed human trigger's own images, and attention the trigger that raised its current question. Direct frontdesk answers use only their trigger. Other ticket or group history images confer no send permission. Sorted attachment IDs distinguish answer and result receipts while retaining text-only receipt identity and order-independent image retries. Same-text supplements to an authorized worker answer can carry different image IDs. DingTalk declares PNG, JPEG and GIF; other channels currently declare no attachment support.
+
+DingTalk uploads images as multipart `media` using the v1.0 OAuth token and the legacy `media/upload?type=image` endpoint. Successful media IDs are cached per attachment for 24 hours (at most 256). The adapter appends sanitized Markdown image links and sends one group message. The alternative `sampleImageMsg` adapter is available for client rendering tests. Missing or permanently rejected attachments settle as `dropped/attachmentUnsupported`; network errors, limits on request rate and 5xx responses retry with the usual Outbox backoff. A lost group-send acknowledgement can still cause a duplicate external message. Received private group pictures are never automatically copied to forge PRs, MRs or Issues.
+
+`activeAttachmentIds` collects current references from open tickets and their triggers, recent triggers, queued assessments, pending outbox receipts and relays, and unconsumed runtime deliveries. `retireUnusedAttachments` is an explicit maintenance helper under the exclusive state lease. It moves only regular attachment files older than 30 days by mtime and absent from the active set into `retired-attachments`. It preserves files for recovery and does not run automatically.
 
 ### Panel-only actions
 

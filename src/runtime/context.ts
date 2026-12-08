@@ -1,6 +1,7 @@
 /** In-process services and lifecycle events shared by the standalone application. */
 import { format } from 'node:util'
 import type { SourceHost } from '../sources/host.ts'
+import type { SourceAttachments } from '../sources/kind.ts'
 import type { Agent, ModelCatalog, PromptSection, Session, SessionController, SessionEvent, SessionPersistence,
   SkillDefinition, SubprocessRuntime, ToolRegistry, UserMessage } from './types.ts'
 
@@ -19,10 +20,7 @@ export interface PromptRegistry {
   section(value: PromptSection): () => void
   assemble(context?: { signal?: AbortSignal }): Promise<{ sections: PromptSection[]; variables: Record<string, string> }>
 }
-export interface AttachmentService {
-  imageLimits: { maxImageBytes: number; maxMessageImageBytes: number }
-  saveImage(input: { data: Uint8Array; mediaType: import('./types.ts').ImageMediaType; name: string }): Promise<import('./types.ts').ImageAttachmentRef>
-}
+export interface AttachmentService extends SourceAttachments {}
 /** Explicit service container and event lifetime for this application, independent of an agent host framework. */
 export class Context {
   readonly agents = new Map<string, Agent>()

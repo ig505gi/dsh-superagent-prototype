@@ -1,11 +1,12 @@
 /** Formats background notices and steering relays delivered to the main Session via the effect queue. */
 import { randomUUID } from 'node:crypto'
-import { followupOwners, isReadOnlyInvestigation, key, liveTicket, type DomainEvent, type Ticket, type WorkerReport } from '../core/index.ts'
+import { followupOwners, isReadOnlyInvestigation, key, liveTicket, storedImages, type DomainEvent, type StoredImageRef, type Ticket, type WorkerReport } from '../core/index.ts'
 import { triggerMessage } from '../executor/paseo.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import { repliedTo } from './links.ts'
 import type { Store } from './store.ts'
 import { ticketCard } from './cards.ts'
+import { reportAttachmentReads } from './report-attachments.ts'
 
 /**
  * A background notice tuple for the main Session: `[name, value, summary]`, where `name` is the coalescing key in
@@ -74,7 +75,7 @@ export const threadFollowedNotice = (ticketId: string, thread: string, reason: s
     `Ticket ${ticketId} follows thread ${thread} for context: ${reason}`)
 
 /** Steering relay payload for the main Session: `id` is the request ID that makes delivery idempotent, and `text` is the message body. */
-export interface Relay { id: string; text: string }
+export interface Relay { id: string; text: string; images?: readonly StoredImageRef[] }
 /** What a follow-up asks of the main Session: nothing but a stop the person asks for, since its ticket's worker decides it. */
 const FOLLOWUP_NOTE = 'Its ticket\'s worker has it and decides; act only if the person asks to stop the work '
   + '(orchestrator_route kind stop with this trigger_id).'
@@ -105,28 +106,31 @@ export function followupRelay(message: { trigger_id: string },
     note: FOLLOWUP_NOTE }) }
 }
 /** Formats a worker report relay for the main Session (truncating summaries over 600 characters behind `ticket/<id>/result`); `replyTo` names the human question trigger it answers. */
-export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string): Relay {
+export function resultRelay(ticket: Ticket, state: string, text: string, replyTo?: string, images: readonly StoredImageRef[] = []): Relay {
   const investigation = isReadOnlyInvestigation(ticket.mandate)
   const resultOnly = investigation && state === 'ready' && !replyTo
-  const id = resultOnly ? key('investigation-ready', ticket.id) : key('worker-result', ticket.id, ticket.updatedAt, text)
+  const id = resultOnly ? key('investigation-ready', ticket.id) : key('worker-result', ticket.id, ticket.updatedAt, text, ...images.map(image => image.id).sort())
   const summary = text.length > 600 ? { summary: text.slice(0, 600), chars: text.length } : { summary: text }
   const report = { kind: 'worker_report', ticket: brief(ticket), trigger_id: ticket.origin.triggerId, state, ...replyTo ? { answer_to: replyTo } : {},
     ...resultOnly ? { reply_purpose: 'result', reply_ticket_id: ticket.id } : investigation && replyTo ? { reply_purpose: 'answer' } : {},
-    ...summary, read: `ticket/${ticket.id}/result` }
-  return { id: `report:${id}`, text: JSON.stringify(report) }
+    ...summary, read: `ticket/${ticket.id}/result`, ...(images.length ? { attachments: reportAttachmentReads(ticket.id, images) } : {}) }
+  return { id: `report:${id}`, text: JSON.stringify(report), ...(images.length ? { images } : {}) }
 }
 /**
  * Converts a worker report recorded on `ticket` into a main-Session relay: a question for a person produces a
  * `worker_attention` relay, and a result, blocker, end, or answer to a question produces a `worker_report` relay, while
- * routine `progress` reports without `answers` stay internal.
+ * routine `progress` reports without answers or images stay internal.
  * @returns The steering `Relay`, or `undefined` when the report is not relayed to the main Session.
  */
-export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers'>): Relay | undefined {
+export function reportRelay(ticket: Ticket, report: Pick<WorkerReport, 'state' | 'summary' | 'question' | 'answers' | 'attachments'>): Relay | undefined {
+  const images = storedImages(report.attachments)
   const asked = report.question ? ticket.attention : undefined
   if (asked) {
-    return { id: `attention:${ticket.id}:${asked.id}`,
-      text: JSON.stringify({ kind: 'worker_attention', ticket: brief(ticket), state: report.state, read: `ticket/${ticket.id}/result` }) }
+    const suffix = images.length ? `:${key(...images.map(image => image.id).sort())}` : ''
+    return { id: `attention:${ticket.id}:${asked.id}${suffix}`,
+      text: JSON.stringify({ kind: 'worker_attention', ticket: brief(ticket), state: report.state, read: `ticket/${ticket.id}/result`,
+        ...(images.length ? { attachments: reportAttachmentReads(ticket.id, images) } : {}) }), ...(images.length ? { images } : {}) }
   }
-  if (report.state === 'progress' && !report.answers) return undefined
-  return resultRelay(ticket, report.state, report.summary, report.answers)
+  if (report.state === 'progress' && !report.answers && !images.length) return undefined
+  return resultRelay(ticket, report.state, report.summary, report.answers, images)
 }

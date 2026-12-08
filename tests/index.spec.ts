@@ -7,6 +7,7 @@ it('imports the complete standalone entry without an installed DSH runtime', () 
   expect(entry.startApplication).toBeTypeOf('function')
   expect(entry.Runtime).toBeTypeOf('function')
   expect(entry.PaseoRuntime).toBeTypeOf('function')
+  expect(entry.retireUnusedAttachments).toBeTypeOf('function')
   expect(entry).not.toHaveProperty('inject')
   expect(entry).not.toHaveProperty('apply')
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { dependencies: Record<string, string>; peerDependencies?: Record<string, string>; dsh?: unknown }

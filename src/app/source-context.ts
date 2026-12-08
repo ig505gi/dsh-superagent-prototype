@@ -13,6 +13,7 @@ export interface SourceContextDeps {
   readonly outbox: Pick<Outbox, 'send'>
   readonly engine: Pick<EngineForSources, 'bindThread' | 'bindChannel' | 'threadClosed'>
   readonly commands: Commands
+  readonly attachments?: SourceContext['attachments']
   readonly sources: SourceRegistry
   /** Throws when accessed before initial setup completes. */
   readonly deployment: Deployment
@@ -36,6 +37,7 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
   return {
     get deployment() { return deps.deployment },
     commands: deps.commands,
+    attachments: deps.attachments,
     ready: deps.ready,
     configured: () => deps.configured(),
     get problem() { return [deps.feishuProblem, deps.setupProblem].find(problem => problem?.place === kind.kind) },
@@ -70,10 +72,17 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       get: id => store.triggers.get(id), latest: thread => store.read.threadTriggers(thread, 1)[0],
       recentBySender: (trigger, limit) => trigger.source === kind.kind && trigger.channel
         ? store.read.recentBySender(kind.kind, trigger.channel.thread, trigger.actor.id, trigger.at, trigger.id, limit) : [],
+      recentByChannel: (trigger, limit, offset) => trigger.source === kind.kind && trigger.channel
+        ? store.read.recentByChannel(kind.kind, trigger.channel.thread, trigger.channel.address.robotCode ?? '', trigger.at, trigger.id, limit, offset) : [],
     },
     receipt: id => {
       const receipt = store.receipts.get(id)
       return receipt?.channel.source === kind.kind ? receipt : undefined
+    },
+    directAnswer: trigger => {
+      if (trigger.source !== kind.kind) return undefined
+      const answer = store.receipts.directAnswer(trigger)
+      return answer?.channel.source === kind.kind ? answer : undefined
     },
     notify: message => { deps.outbox.send(message) },
     report: (entry, value) => {

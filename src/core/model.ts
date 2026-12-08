@@ -10,6 +10,47 @@ export interface ThreadRef { source: string; id: string }
 /** Write-only address on a thread; the address format belongs to the source. */
 export interface ChannelRef { source: string; thread: string; address: Record<string, string> }
 
+export const IMAGE_MEDIA_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'] as const
+export type ImageMediaType = typeof IMAGE_MEDIA_TYPES[number]
+export const isImageMediaType = (value: unknown): value is ImageMediaType => IMAGE_MEDIA_TYPES.some(type => type === value)
+export const isAttachmentId = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9-]+$/.test(value)
+
+/** A stored image reference, safe to retain in a Trigger, report or reply without its filesystem path. */
+export interface StoredImageRef {
+  id: string; mediaType: ImageMediaType; name: string; bytes: number
+  source?: 'message' | 'reply'
+}
+export interface DingtalkReplyMeta {
+  messageId?: string; senderName?: string; at?: string; msgType?: string; text?: string; images?: StoredImageRef[]
+}
+const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+/** Read only the supported fields of persisted image references. */
+export function storedImages(value: unknown): StoredImageRef[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap(item => {
+    const { id, mediaType, name, bytes, source } = record(item)
+    if (!isAttachmentId(id) || !isImageMediaType(mediaType) || typeof name !== 'string' || !name
+      || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes <= 0) return []
+    return [{ id, mediaType, name, bytes, ...(source === 'message' || source === 'reply' ? { source } : {}) }]
+  })
+}
+/** Merge historical references by their stored attachment ID. */
+export function mergeStoredImages(...values: unknown[]): StoredImageRef[] {
+  return [...new Map(values.flatMap(storedImages).map(ref => [ref.id, ref])).values()]
+}
+export function dingtalkReplyMeta(value: unknown): DingtalkReplyMeta | undefined {
+  const { messageId, senderName, at, msgType, text, images } = record(value)
+  const reply: DingtalkReplyMeta = {}
+  if (typeof messageId === 'string') reply.messageId = messageId
+  if (typeof senderName === 'string') reply.senderName = senderName
+  if (typeof at === 'string') reply.at = at
+  if (typeof msgType === 'string') reply.msgType = msgType
+  if (typeof text === 'string') reply.text = text
+  const refs = storedImages(images)
+  if (refs.length) reply.images = refs
+  return Object.keys(reply).length ? reply : undefined
+}
+
 /** Stable key of a thread across the whole domain. */
 export const threadKey = (ref: ThreadRef): string => `${ref.source}:${ref.id}`
 /**
@@ -234,7 +275,9 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; attachments?: readonly StoredImageRef[] }
+  /** Images accumulated across all reports of this assignment. Older records may only have report.attachments. */
+  attachments?: readonly StoredImageRef[]
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -284,7 +327,7 @@ export type TicketEndBy = 'executor' | 'human'
 /** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, or stopped by a person. */
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
-export interface Attention { id: string; question: string; triggerId?: string }
+export interface Attention { id: string; question: string; triggerId?: string; replyIds?: readonly string[] }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
 export interface Ticket {
   id: string
@@ -346,6 +389,9 @@ export function reached(ticket: Ticket, trigger: Trigger, thread: (key: string) 
 export const latestAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.at(-1)
 /** The latest report any of a ticket's Assignments made, which is what the ticket last said. */
 export const latestReport = (ticket: Pick<Ticket, 'assignments'>): Assignment['report'] => ticket.assignments.findLast(assignment => assignment.report)?.report
+/** Images from every report belonging to this ticket, including earlier assignments and legacy records. */
+export const reportImages = (ticket: Pick<Ticket, 'assignments'>): StoredImageRef[] =>
+  mergeStoredImages(...ticket.assignments.flatMap(assignment => [assignment.attachments, assignment.report?.attachments]))
 /**
  * Until when a ticket's worker had a turn to read what reached it: its latest report, but a progress report when `progress`
  * is false, or the end of its latest turn, whichever is later.

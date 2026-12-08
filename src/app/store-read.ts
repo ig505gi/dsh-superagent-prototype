@@ -13,6 +13,11 @@ export function storeReads(db: DatabaseSync) {
     values(`SELECT value FROM trigger WHERE value ->> '$.channel.thread' = ? AND value ->> '$.actor.id' = ?
       AND value ->> '$.source' = ? AND value ->> '$.human' = 1 AND at <= ? AND id <> ?
       ORDER BY at DESC, rowid DESC LIMIT ?`, thread, sender, source, through, except, limit),
+  /** Earlier human messages received by the same robot in the channel, newest first. */
+  recentByChannel: (source: string, thread: string, robotCode: string, through: string, except: string, limit: number, offset = 0): Trigger[] =>
+    values(`SELECT value FROM trigger WHERE value ->> '$.channel.thread' = ? AND value ->> '$.source' = ?
+      AND value ->> '$.human' = 1 AND value ->> '$.channel.address.robotCode' = ? AND at <= ? AND id <> ?
+      ORDER BY at DESC, rowid DESC LIMIT ? OFFSET ?`, thread, source, robotCode, through, except, limit, offset),
   /** Per-source trigger counts since `since`, plus the latest arrival timestamp across all time. */
   triggerStats: (since: string): Record<string, { received: number; filtered: number; lastAt: string }> => {
     const result: Record<string, { received: number; filtered: number; lastAt: string }> = {}

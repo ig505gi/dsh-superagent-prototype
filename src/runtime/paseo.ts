@@ -3,26 +3,30 @@ import { createHostClient } from '@getpaseo/client/node'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { addAbortListener } from 'node:events'
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { readFile } from 'node:fs/promises'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
-import { latestAssignment, liveTicket, key } from '../core/index.ts'
+import { isAttachmentId, isImageMediaType, latestAssignment, liveTicket, key } from '../core/index.ts'
 import type { Runtime } from '../app/runtime.ts'
 import type { StandaloneConfig } from '../server/config.ts'
 import { resolveRoleModel } from '../app/role-models.ts'
 import { mandateInstructions } from '../executor/paseo.ts'
 import { workerBin } from '../infra/environment.ts'
+import { realpathWithin, realpathWithinSync } from '../infra/paths.ts'
+import { retireOwned } from '../infra/retention.ts'
+import { INLINE_IMAGE_LIMITS } from '../infra/image.ts'
 import { policyVersion, RoleModelSchema, settingsPolicy, type RoleModel } from '../policy.ts'
 import { paseoNotification, PASEO_AGENT_ID } from '../sources/paseo-channel.ts'
 import type { OutboundMessage } from '../core/index.ts'
 import type { Health } from '../sources/host.ts'
-import { Context } from './context.ts'
+import { Context, type AttachmentService } from './context.ts'
 import { commandEnvironment, LocalProcesses } from './process.ts'
 import { RuntimeState, type Binding, type Delivery, type Notice, type OwnedExecution } from './state.ts'
 import { ManagedAgent } from './session.ts'
 import { ShellJobs } from './jobs.ts'
-import { safeProviderFailure } from './failures.ts'
+import { imageDeliveryRejected, safeProviderFailure } from './failures.ts'
 import { deliveryBody, deliveryReference, digest, stableId } from './envelope.ts'
 import { contextBlock, snapshotBody, sha256, type EffectiveSnapshot } from './snapshot.ts'
 import { managedToolDefinitions, executeManagedTool, controlToolNames } from './tools.ts'
@@ -117,11 +121,44 @@ export class PaseoRuntime {
       read: async (offset: number, limit: number) => ({ events: this.state.list('event', id).slice(offset, offset + limit) }), [Symbol.asyncDispose]: async () => {},
     }) })
     ctx.reflect.provide('llm', { resolveModelInfo: async (_provider: string, _model: string) => ({ inputModalities: ['text', 'image'] }) })
-    ctx.reflect.provide('attachments', { imageLimits: { maxImageBytes: 10_000_000, maxMessageImageBytes: 20_000_000 },
-      saveImage: async (input: { data: Uint8Array; mediaType: string; name: string }) => {
-        const id = randomUUID(), directory = join(config.stateDir, 'attachments'); mkdirSync(directory, { recursive: true, mode: 0o700 })
-        const path = join(directory, id); writeFileSync(path, input.data, { mode: 0o600 }); return { id, path, mediaType: input.mediaType, name: input.name }
-      } })
+    const directory = join(config.stateDir, 'attachments')
+    const archive = join(config.stateDir, 'retired-attachments')
+    const imageSize = (id: string): number | undefined => {
+      if (!isAttachmentId(id)) return undefined
+      try {
+        const info = statSync(realpathWithinSync(directory, id))
+        return info.isFile() ? info.size : undefined
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return undefined
+        throw error
+      }
+    }
+    const attachments: AttachmentService = {
+      imageLimits: { maxImageBytes: 10_000_000, maxMessageImageBytes: 20_000_000 },
+      saveImage: async ({ data, mediaType, name }) => {
+        if (!isImageMediaType(mediaType) || !data.byteLength || data.byteLength > attachments.imageLimits.maxImageBytes) throw new Error('Unsupported image or image byte limit exceeded')
+        const id = randomUUID(); mkdirSync(directory, { recursive: true, mode: 0o700 })
+        const path = join(directory, id), fd = openSync(path, 'wx', 0o600)
+        try {
+          try { writeFileSync(fd, data) } finally { closeSync(fd) }
+        } catch (error) {
+          await retireOwned(path, archive)
+          throw error
+        }
+        return { id, path, mediaType, name, bytes: data.byteLength }
+      },
+      retireImage: async id => {
+        if (!isAttachmentId(id)) throw new Error('Invalid attachment ID')
+        await retireOwned(join(directory, id), archive)
+      },
+      read: async id => {
+        if (!isAttachmentId(id)) throw new Error('Invalid attachment ID')
+        return readFile(await realpathWithin(directory, id))
+      },
+      size: imageSize,
+      has: id => imageSize(id) !== undefined,
+    }
+    ctx.reflect.provide('attachments', attachments)
     this.jobs = new ShellJobs(this.state, config.stateDir, job => this.jobEnded(job))
     ctx.reflect.provide('jobs', this.jobs)
     ctx.reflect.provide('subagents', {
@@ -484,6 +521,7 @@ export class PaseoRuntime {
       "Call a tool with `superagent-tool call <tool_name> '<json>'`. For multiline input or embedded quotes, pass JSON through stdin.",
       "Example:\n\`\`\`sh\nsuperagent-tool call orchestrator_read --stdin <<'JSON'\n{\"resource\":\"prompts/current\"}\nJSON\n\`\`\`",
       'Read the returned content and structuredContent. A nonzero exit code indicates that the call failed.',
+      'If an image block lists local_image_path, open that file with your native image tool.',
       'Available tools:\n' + tools,
     ].join('\n\n')
   }
@@ -659,8 +697,8 @@ export class PaseoRuntime {
       const send = latest.attempt ? latest : this.withContext(binding, latest)
       this.state.put('delivery', id, send)
       if (history.epoch) this.recordAttempt(binding, send, row.remoteId, history.epoch, true)
-      await this.submit(binding, row.remoteId, send.body)
-      await this.options.afterRemoteSend?.(send)
+      await this.submit(binding, row.remoteId, send.body, send)
+      await this.options.afterRemoteSend?.(this.state.get('delivery', id)!)
       this.recordSentContext(binding, send)
     } else await this.wakeInterrupted(binding, latest, history, false)
     this.state.atomic(() => {
@@ -753,13 +791,78 @@ export class PaseoRuntime {
       if (await this.wakeInterrupted(binding, row, history, true)) return
     }
   }
-  private async submit(binding: Binding, messageId: string, body: string): Promise<void> {
+  /** Resolve only local references, enforcing the byte limits again against actual file sizes. */
+  private async inlineImages(row: Delivery) {
+    const images: { data: string; mimeType: string }[] = [], notes: string[] = []
+    const omitted = new Set(row.omittedImageIds), seen = new Set<string>()
+    let bytes = 0
+    if (!row.imageFallback) for (const block of row.message.content) {
+      if (block.type !== 'image') continue
+      const { id, mediaType } = block.attachment
+      if (!isAttachmentId(id) || !isImageMediaType(mediaType)) throw new Error('Invalid image attachment reference')
+      if (seen.has(id) || omitted.has(id)) continue
+      seen.add(id)
+      const omit = (note: string) => { omitted.add(id); notes.push(note) }
+      if (images.length >= INLINE_IMAGE_LIMITS.count) { omit(`[image omitted by inline limits: ${id}]`); continue }
+      let data: Uint8Array
+      try { data = await this.context.attachments.read(id) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+        omit(`[image unavailable: ${id}]`)
+        continue
+      }
+      if (data.byteLength > INLINE_IMAGE_LIMITS.singleBytes || bytes + data.byteLength > INLINE_IMAGE_LIMITS.totalBytes) {
+        omit(`[image omitted by inline limits: ${id}]`); continue
+      }
+      bytes += data.byteLength
+      images.push({ data: Buffer.from(data).toString('base64'), mimeType: mediaType })
+    }
+    return { images, notes, omittedImageIds: [...omitted] }
+  }
+  /** Keep the exact transmitted frame durable, including any image downgrade, for rebuilt native timelines. */
+  private amendImageDelivery(row: Delivery, notes: string[], patch: Pick<Delivery, 'imageFallback' | 'omittedImageIds'>): Delivery {
+    const current = this.state.get('delivery', row.id)!, prior = deliveryReference(current.body)
+    const text = prior ? current.body.slice(current.body.indexOf('\n') + 1) : current.body
+    const updated = { ...current, ...patch, body: deliveryBody(row.message.id, `${text}\n\n${notes.join('\n')}`),
+      ...(prior ? { priorBodyDigests: [...new Set([...(current.priorBodyDigests ?? []), prior.digest])] } : {}) }
+    this.state.put('delivery', row.id, updated)
+    return updated
+  }
+  private async submit(binding: Binding, messageId: string, body: string, delivery?: Delivery): Promise<void> {
     const owner = binding.id
     this.submitting.set(owner, (this.submitting.get(owner) ?? 0) + 1)
     try {
+      const authorized = () => {
+        this.assertBinding(binding)
+        if (this.cancelling.has(owner) || this.binding(owner).resumeEpoch !== binding.resumeEpoch) throw new Error('The Paseo delivery was cancelled')
+      }
+      const imageInput = delivery ? await this.inlineImages(delivery) : undefined
+      const images = imageInput?.images ?? []
+      authorized()
+      if (delivery) {
+        const current = this.state.get('delivery', delivery.id)
+        if (!current || current.removedAt) throw new Error('The Paseo delivery was cancelled')
+        if (current.consumedAt || current.acceptedAt) return
+      }
+      if (delivery && imageInput?.notes.length) {
+        body = this.amendImageDelivery(delivery, [...imageInput.notes, 'Use orchestrator_read with the listed image read resources.'],
+          { omittedImageIds: imageInput.omittedImageIds }).body
+      }
       if (this.toolSignals.get(owner)?.signal.aborted) this.toolSignals.set(owner, new AbortController())
       this.agent(owner).status = 'running'
-      await this.client.sendAgentMessage(binding.agentId, body, { messageId, activeTurnBehavior: 'steer' })
+      try {
+        await this.client.sendAgentMessage(binding.agentId, body, { messageId, activeTurnBehavior: 'steer', ...(images.length ? { images } : {}) })
+      } catch (error) {
+        if (!delivery || !images.length || !imageDeliveryRejected(error)) throw error
+        // A rejection can race the original receipt. Degrade only while the original input is demonstrably unheld.
+        const history = await this.syncTimeline(binding)
+        authorized()
+        const current = this.state.get('delivery', delivery.id)
+        if (history.held.has(messageId) || history.ambiguous.has(messageId) || !current || current.acceptedAt || current.consumedAt || current.removedAt) throw error
+        body = this.amendImageDelivery(delivery, ['[Inline images were rejected. Use orchestrator_read with each listed image read resource.]'], { imageFallback: true }).body
+        this.agent(owner).status = 'running'
+        await this.client.sendAgentMessage(binding.agentId, body, { messageId, activeTurnBehavior: 'steer' })
+      }
     } finally {
       const remaining = this.submitting.get(owner)! - 1
       if (remaining) this.submitting.set(owner, remaining)
@@ -972,7 +1075,7 @@ export class PaseoRuntime {
         // Rebuilt provider history may have different entry IDs, while the intact delivery frame retains its application ID.
         const original = byMessageId.get(ref.id)
         const continuation = this.state.get('value', `internal-message:${ref.id}`)?.value === binding.id && recoveryBody(ref.id, item.text)
-        const id = original?.body === item.text ? original.remoteId : continuation ? ref.id : undefined
+        const id = original && (original.body === item.text || original.priorBodyDigests?.includes(ref.digest)) ? original.remoteId : continuation ? ref.id : undefined
         if (!id) continue
         const nativeMessageId = nativeId(item)
         if (original?.nativeMessageId && nativeMessageId && original.nativeMessageId !== nativeMessageId) continue
@@ -1188,9 +1291,9 @@ export class PaseoRuntime {
       const structuredContent = imageContent ? metadata : result
       const content: unknown[] = [{ type: 'text', text: JSON.stringify(structuredContent) }]
       if (imageContent) content.push(imageContent)
-      if (typeof image.id === 'string' && /^[a-f0-9-]+$/.test(image.id)) {
-        const data = readFileSync(join(this.config.stateDir, 'attachments', image.id))
-        content.push({ type: 'image', data: data.toString('base64'), mimeType: image.mediaType })
+      if (isAttachmentId(image.id)) {
+        const data = await this.context.attachments.read(image.id).catch(() => { throw new Error('The stored image could not be read') })
+        content.push({ type: 'image', data: Buffer.from(data).toString('base64'), mimeType: image.mediaType })
       }
       reply(200, { content, structuredContent })
     } catch (error) {

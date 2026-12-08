@@ -1,9 +1,23 @@
 /** Idempotent message delivery to DSH agents across Session restarts. */
 import type { Context } from '../runtime/context.ts'
 import type { Agent } from '../runtime/types.ts'
-import { freezeMessage, MessageId, type UserMessage } from '../runtime/types.ts'
+import { freezeMessage, MessageId, type ContentBlock, type UserMessage } from '../runtime/types.ts'
 import type { Session } from '../runtime/types.ts'
+import type { StoredImageRef } from '../core/model.ts'
+import { INLINE_IMAGE_LIMITS } from '../infra/image.ts'
 
+/** The text projection lists every image, while the native message carries only references within transport limits. */
+function imageBlocks(images: readonly StoredImageRef[]): ContentBlock[] {
+  const blocks: ContentBlock[] = [], seen = new Set<string>()
+  let bytes = 0
+  for (const { id, name, mediaType, bytes: size } of images) {
+    if (blocks.length >= INLINE_IMAGE_LIMITS.count) break
+    if (seen.has(id) || size > INLINE_IMAGE_LIMITS.singleBytes || bytes + size > INLINE_IMAGE_LIMITS.totalBytes) continue
+    blocks.push({ type: 'image', attachment: { id, mediaType, name } })
+    seen.add(id); bytes += size
+  }
+  return blocks
+}
 
 type Seen = { ids: Set<string>; loaded?: Promise<void> }
 /** The id of the message delivered under `requestId`, the same on every retry. */
@@ -58,7 +72,7 @@ export class AgentDelivery {
   }
   /** Delivers once to the selected inbox, or injects into history without waking the agent, and flushes Session persistence before acknowledging the producer. */
   async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string; mergeKey?: string }, signal: AbortSignal, authorize?: () => void,
-    accepted?: () => void): Promise<void> {
+    accepted?: () => void, images: readonly StoredImageRef[] = []): Promise<void> {
     signal.throwIfAborted()
     const seen = await this.history(agent)
     signal.throwIfAborted()
@@ -69,7 +83,7 @@ export class AgentDelivery {
     if (!seen.ids.has(id) && !pending) {
       const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: mode.inject, ...(mode.mergeKey ? { mergeKey: mode.mergeKey } : {}) }
         : { kind: 'dsh-superagent' as const, form: 'relay' as const }
-      const message = freezeMessage({ id, role: 'user' as const, content: [{ type: 'text' as const, text }], source })
+      const message = freezeMessage({ id, role: 'user' as const, content: [{ type: 'text' as const, text }, ...imageBlocks(images)], source })
       if (typeof mode === 'object') { await agent.inject(message); seen.ids.add(id) }
       else if (mode === 'steer') await agent.steer(message)
       else await agent.followup(message)

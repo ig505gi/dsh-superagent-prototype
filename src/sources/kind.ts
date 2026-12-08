@@ -1,7 +1,7 @@
 /** SourceKind plugin contract: configuration schema, UI form fields, policy integration, channel adapter, and thread context reader. */
 import type { Agent } from '../runtime/types.ts'
 import type { z } from 'zod'
-import type { OutboundMessage, ScopeResult, Trigger } from '../core/index.ts'
+import type { ImageMediaType, OutboundMessage, ScopeResult, StoredImageRef, Trigger } from '../core/index.ts'
 import type { Deployment } from '../deployment.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { SourceContext, SourceHost } from './host.ts'
@@ -22,6 +22,21 @@ export type FieldSpec =
   | FieldBase & { type: 'rows'; columns: ({ key: string; label: Localized; type: 'text'; pattern?: string; optional?: boolean; choose?: Localized; refresh?: Localized } | { key: string; label: Localized; type: 'select'; options: { value: string; label: Localized }[] })[] }
 
 export interface VariableSpec { key: string; description: Localized }
+/** Storage capabilities shared by sources without depending on the runtime or filesystem. */
+export interface SourceAttachments {
+  readonly imageLimits: { maxImageBytes: number; maxMessageImageBytes: number }
+  saveImage(input: { data: Uint8Array; mediaType: ImageMediaType; name: string }): Promise<StoredImageRef>
+  /** Recoverably retire an image created by a failed operation before its reference was committed. */
+  retireImage(id: string): Promise<void>
+  read(id: string): Promise<Uint8Array>
+  /** The actual size of a stored regular file, or undefined if missing. Synchronous for reply transactions. */
+  size(id: string): number | undefined
+  /** Whether this ID resolves to an existing stored image file. Filesystem failures other than ENOENT propagate. */
+  has(id: string): boolean
+}
+export type SourceChannelHost = Pick<SourceContext, 'commands' | 'attachments'>
+/** A permanent attachment delivery failure; the outbox can settle its receipt without retrying. */
+export class PermanentAttachmentError extends Error {}
 export interface EnvironmentInput<C> { deployment: Deployment; config: C; trigger?: Trigger }
 export interface AdmissionRowView { id: string; label: Localized | string; note: Localized; cells: { listedUnaddressed: boolean; unlistedAddressed: boolean; unlistedUnaddressed: boolean } }
 /** Policy extension for a source kind, defining allowed senders, admission table rows, and optional external roster sync. */
@@ -46,17 +61,20 @@ export type ChannelLinks = Partial<Pick<Deployment, 'repository' | 'feishu'>>
 export interface SourceChannel<C> {
   /** Whether a reply may still go to `address`; without it, every address may receive replies. */
   allowed?(address: Record<string, string>, config: C): boolean
+  /** Media types this channel can send; an omitted list means text only. */
+  attachmentTypes?: readonly string[]
   /**
    * Sends a message idempotently by ID; returns `'gone'` when the target conversation no longer accepts replies.
    * @throws when delivery failed but may succeed on a later retry.
    */
-  send(host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'>
+  send(host: SourceChannelHost, message: OutboundMessage): Promise<'sent' | 'gone'>
   /** Returns the URL and label for `address`; `url` is empty when `links` lack the required deployment info. */
   link(address: Record<string, string>, links: ChannelLinks): ChannelLink
 }
 /** Normalized message returned by thread context readers; `bot` marks a non-human sender whose message can never authorize work on its own (at most an inferred candidate). */
 export interface ContextMessage {
   id: string; from: string; at: string; text: string
+  name?: string; images?: string[]
   bot?: true; deleted?: true; reply_to?: string; url?: string; path?: string; line?: number
 }
 export type ContextPartName = 'thread' | 'root' | 'parent'

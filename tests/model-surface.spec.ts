@@ -38,8 +38,8 @@ interface Skill { name: string; description: string; content: string }
  * Maximum combined character count of system prompt and tool definitions per role (~5% above baseline).
  * Lower this limit when shrinking model-facing text; raise it only intentionally and explain why in the commit message.
  */
-// The orchestrator now also owns direct frontdesk answers and guarded local checkout updates.
-const BUDGET: Record<Role, number> = { orchestrator: 61_500, worker: 40_500 }
+// Includes stored inbound and report images, DingTalk group history and attachment-aware reply schemas.
+const BUDGET: Record<Role, number> = { orchestrator: 61_750, worker: 40_500 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts', ASSESSMENT = 'src/app/assessment.ts'
 const EXECUTOR = 'src/executor/paseo.ts', ERRORS = 'src/core/errors.ts'
@@ -328,7 +328,7 @@ function failures(): Map<string, string> {
       if (word!.split('/').some(part => REPORT_WORDS.test(part)) && !(TICKET_STATES as readonly string[]).includes(word!)) fail(`"${phrase}" is not a card state`)
     }
     for (const [phrase] of text.matchAll(/\bwait(?:ing)? for (?:ready|waiting|blocked|failed)\b(?! report)/g)) fail(`"${phrase}" names a report state without report`)
-    for (const [found] of text.matchAll(/\b(?:ticket|trigger|decision|prompts|prompt-preview|models|feishu|github)\/[^\s"'`,;)\]]*/g)) {
+    for (const [found] of text.matchAll(/\b(?:ticket|trigger|decision|prompts|prompt-preview|models|feishu|github|dingtalk)\/[^\s"'`,;)\]]*/g)) {
       const name = found.replace(/[.:]+$/, '')
       if (!RESOURCE_NAMES.some(pattern => pattern.test(name))) fail(`${name} is not a resource orchestrator_read reads`)
     }
@@ -366,6 +366,18 @@ it('collects both roles\' tools, prompts, skills and inputs', () => {
     'worker input recovery', 'worker input note', 'worker input trigger (context)', 'orchestrator input follow_up',
     'orchestrator input thread_followed', 'orchestrator tool orchestrator_reply error']) expect(wheres).toContain(where)
   expect(sessions.refusal).not.toBe('')
+})
+
+it('advertises report screenshots and scoped attachment reads, with outbound attachments confined to the main Session', () => {
+  const main = toolsOf('orchestrator'), worker = toolsOf('worker')
+  const schemas = (tool: Tool) => tool.parameters as { properties: Record<string, unknown> }
+  expect(schemas(main.get('orchestrator_reply')!).properties).toHaveProperty('attachment_ids')
+  expect(schemas(worker.get('orchestrator_report')!).properties).toHaveProperty('screenshots')
+  expect(worker.has('orchestrator_reply')).toBe(false)
+  for (const role of [main, worker]) expect(JSON.stringify(role.get('orchestrator_read')!.parameters)).toContain('ticket/<id>/attachment/<id>')
+  const gitlab = promptParts(host.runtime.prompts.current().config, 'worker', undefined, undefined, 'gitlab').map(part => part.text).join('\n')
+  expect(gitlab).toContain('Never copy received DingTalk group images into GitLab MRs or Issues')
+  expect(gitlab).toContain('relative paths in the ticket directory')
 })
 
 it('names only registered tools, schema options, environment variables and glossary words, with the enforced word limits', () => {

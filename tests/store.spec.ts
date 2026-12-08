@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Store, SCHEMA_VERSION } from '../src/app/store.ts'
-import { MemoryRepositories, key, type Assignment, type Decision, type Repositories, type Thread, type Ticket } from '../src/core/index.ts'
+import { MemoryRepositories, key, type Assignment, type Decision, type Repositories, type Thread, type Ticket, type Trigger } from '../src/core/index.ts'
 import { threadFacts } from '../src/app/views/records.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -38,6 +38,26 @@ it('finds triggers by thread', () => {
   expect(store.read.subscribedThreads()).toEqual([])
   store.close()
 })
+it('pages received human channel history by source, thread and robot, adding the channel index to an existing store', () => {
+  const path = join(directory, 'orchestrator.sqlite'), original = new Store(path)
+  const record = (id: string, at: string, from: string, overrides: Partial<Trigger> = {}): Trigger => ({
+    id, at, source: 'dingtalk', actor: { source: 'dingtalk', id: from }, human: true, text: id, meta: {}, threads: [{ source: 'dingtalk', id }],
+    channel: { source: 'dingtalk', thread: 'dingtalk:group', address: { conversationId: 'group', robotCode: 'bot' } }, ...overrides,
+  })
+  for (const trigger of [record('old', '1', 'alice'), record('newer', '2', 'bob'), record('tie', '2', 'alice'), record('current', '3', 'alice'),
+    record('future', '4', 'alice'), record('bot-echo', '2', 'bot', { human: false }), record('other-source', '2', 'alice', { source: 'paseo' }),
+    record('other-robot', '2', 'alice', { channel: { source: 'dingtalk', thread: 'dingtalk:group', address: { robotCode: 'other' } } }),
+    record('other-group', '2', 'alice', { channel: { source: 'dingtalk', thread: 'dingtalk:elsewhere', address: { robotCode: 'bot' } } })]) original.triggers.save(trigger)
+  original.db.exec('DROP INDEX trigger_channel_at'); original.close()
+  const store = new Store(path)
+  try {
+    const read = (limit: number, offset = 0) => store.read.recentByChannel('dingtalk', 'dingtalk:group', 'bot', '3', 'current', limit, offset).map(trigger => trigger.id)
+    expect(read(2)).toEqual(['tie', 'newer'])
+    expect(read(2, 2)).toEqual(['old'])
+    expect(read(2, 3)).toEqual([])
+    expect(store.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='trigger_channel_at'").get()?.name).toBe('trigger_channel_at')
+  } finally { store.close() }
+})
 const ticket = (id: string, state: 'open' | 'ended', assignments: Pick<Assignment, 'state'>[], undelivered: string[] = []): Ticket => ({
   id, title: id, decisionId: '', mandate: { strength: 'explicit', policyVersion: '', basis: { via: 'listed' }, actor: { source: 'x', id: '' }, scope: '' },
   channels: [], assignments: assignments.map((item, index) => ({ id: `${id}-${index}`, createdAt: '', ...item })), inputs: [],
@@ -46,6 +66,20 @@ const ticket = (id: string, state: 'open' | 'ended', assignments: Pick<Assignmen
 const thread = (id: string, source: string, fields: Partial<Thread> = {}): Thread =>
   ({ key: `${source}:${id}`, ref: { source, id }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {}, ...fields })
 const ids = (items: { id?: string; key?: string }[]) => items.map(item => item.id ?? item.key).sort()
+it.each(['sent', 'attachmentUnsupported'] as const)('retains attachments when settling a withdrawn in-flight receipt as %s', outcome => {
+  const store = new Store(join(directory, 'outbox.sqlite'))
+  try {
+    const message = { id: 'image-reply', kind: 'reply' as const, text: 'Evidence', channel: { source: 'dingtalk', thread: 'group', address: {} },
+      ticketId: 'ticket', answerTo: 'question', attachments: [{ id: 'abcdef', mediaType: 'image/png' as const, name: 'evidence.png', bytes: 123 }] }
+    store.receipts.add(message)
+    const inFlight = store.receipts.get(message.id)!
+    expect(store.receipts.withdraw(message.id)).toBe(true)
+    store.receipts.settle(inFlight, outcome)
+    expect(store.receipts.get(message.id)).toMatchObject({ ...message, status: outcome === 'sent' ? 'sent' : 'dropped' })
+    expect(store.receipts.add(message)).toBe(false)
+    expect(store.receipts.get(message.id)?.attachments).toEqual(message.attachments)
+  } finally { store.close() }
+})
 it('reads the working sets alone, in SQLite as in memory, and follows each save', () => {
   const store = new Store(join(directory, 'orchestrator.sqlite'))
   for (const repo of [store, new MemoryRepositories()] as Repositories[]) {

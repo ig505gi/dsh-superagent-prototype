@@ -4,6 +4,7 @@ import { createUserMessage, type UserMessage } from '../src/runtime/types.ts'
 import { SessionId, SessionSeq, type SessionEvent } from '../src/runtime/types.ts'
 import { expect, it, vi } from 'vitest'
 import { AgentDelivery } from '../src/app/delivery.ts'
+import type { StoredImageRef } from '../src/core/model.ts'
 
 function fixture(history: UserMessage[] = []) {
   const ctx = new Context()
@@ -23,7 +24,8 @@ function fixture(history: UserMessage[] = []) {
   ctx.reflect.provide('sessionPersistence', { open, flush })
   const delivery = new AgentDelivery(ctx)
   const signal = new AbortController()
-  const send = (id = 'request', mode: 'queue' | 'steer' = 'steer') => delivery.send(agent, id, '{"event_id":"event"}', mode, signal.signal)
+  const send = (id = 'request', mode: 'queue' | 'steer' = 'steer', images: StoredImageRef[] = []) =>
+    delivery.send(agent, id, '{"event_id":"event"}', mode, signal.signal, undefined, undefined, images)
   const inject = (id: string, summary: string) => delivery.send(agent, id, '{"settings_saved":"policy"}', { inject: summary }, signal.signal)
   const holds = (id: string) => delivery.holds(agent, id)
   const consume = (message: UserMessage) => {
@@ -52,6 +54,14 @@ it.each(['queue', 'steer'] as const)('delivers %s as an orchestrator relay, dedu
   await restored.send('request', mode)
   expect(restored.steer).not.toHaveBeenCalled()
   expect(restored.followup).not.toHaveBeenCalled()
+})
+
+it('selects image references by count and byte budget before message persistence', async () => {
+  const f = fixture()
+  const refs: StoredImageRef[] = [4_000_001, 4_000_000, 4_000_000, 80].map((bytes, i) => ({ id: `${i + 1}`, mediaType: 'image/png', name: `image-${i}.png`, bytes }))
+  await f.send('images', 'steer', refs)
+  expect(f.steer.mock.calls[0]![0].content).toEqual([{ type: 'text', text: '{"event_id":"event"}' },
+    ...refs.slice(1, 3).map(({ id, mediaType, name }) => ({ type: 'image', attachment: { id, mediaType, name } }))])
 })
 
 it.each(['pending', 'consumed', 'live'] as const)('recognizes legacy plugin identity in %s input without rewriting it', async location => {

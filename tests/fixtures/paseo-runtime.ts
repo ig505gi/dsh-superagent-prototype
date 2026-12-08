@@ -26,7 +26,7 @@ export class TestDaemon {
   readonly history = new Map<string, { seqStart: number; seqEnd: number; item: Record<string, unknown> }[]>()
   readonly creates: Parameters<Client['createAgent']>[0][] = []
   readonly workspaceTitles = new Map<string, string | null>()
-  readonly sent: { agentId: string; text: string; messageId: string }[] = []
+  readonly sent: { agentId: string; text: string; messageId: string; images?: { data: string; mimeType: string }[] }[] = []
   readonly archived: string[] = []
   profiles = [assessorProfile, executorProfile]
   providers = [{ provider: 'pi', available: true }, { provider: 'codex', available: true }]
@@ -57,10 +57,10 @@ export class TestDaemon {
       return { agentId: id, agent: this.snapshots.get(id), entries: page, epoch: this.timelineEpoch, hasOlder: filtered.length > page.length,
         startCursor: page[0] ? { epoch: this.timelineEpoch, seq: page[0].seqStart } : undefined }
     },
-    sendAgentMessage: async (id: string, text: string, options: { messageId: string }) => {
+    sendAgentMessage: async (id: string, text: string, options: { messageId: string; images?: { data: string; mimeType: string }[] }) => {
       const history = this.history.get(id)!
       if (!this.sent.some(row => row.agentId === id && row.messageId === options.messageId)) {
-        this.sent.push({ agentId: id, text, messageId: options.messageId })
+        this.sent.push({ agentId: id, text, messageId: options.messageId, ...(options.images ? { images: options.images } : {}) })
         if (this.exposeInput) history.push({ seqStart: history.length + 1, seqEnd: history.length + 1, item: { type: 'user_message', clientMessageId: options.messageId, text } })
       }
       this.status(id, 'running', false); return { accepted: true }

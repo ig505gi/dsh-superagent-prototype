@@ -3,6 +3,7 @@ import type { ChannelRef, ReceiveResult, OutboundMessage, ReplyStatus, Thread, T
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
 import type { SourceRegistry } from './registry.ts'
+import type { SourceAttachments } from './kind.ts'
 import type { SetupProblem } from '../setup.ts'
 import type { Family, Key } from '../kv.ts'
 import { fill } from '../infra/text.ts'
@@ -31,6 +32,7 @@ export interface ThreadDescription { label?: string; url?: string; facts?: Recor
 export interface SourceContext {
   readonly deployment: Deployment
   readonly commands: Commands
+  readonly attachments?: SourceAttachments
   readonly ready: Promise<void>
   /** True once setup resolved the repository and accounts; Sources poll only then. */
   configured(): boolean
@@ -66,9 +68,13 @@ export interface SourceContext {
     /** The newest Trigger on a Thread. */
     latest(thread: string): Trigger | undefined
     recentBySender(trigger: Trigger, limit: number): Trigger[]
+    /** Earlier human messages received in the same channel, including other senders. */
+    recentByChannel(trigger: Trigger, limit: number, offset?: number): Trigger[]
   }
   /** A receipt from this Source's outbox, including the actual text that was queued. */
   receipt(id: string): (OutboundMessage & { status: ReplyStatus }) | undefined
+  /** Most recent confirmed direct answer to one of this Source's triggers. */
+  directAnswer(trigger: Trigger): (OutboundMessage & { status: ReplyStatus }) | undefined
   notify(message: OutboundMessage): void
   /** Reports the state of one of this kind's declared health entries; throws for undeclared entry names. */
   report(entry: string, health: Health): void

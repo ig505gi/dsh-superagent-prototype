@@ -17,6 +17,8 @@ export interface Delivery {
   id: string; owner: string; generation: number; assignmentId?: string; remoteId: string
   nativeMessageId?: string
   message: UserMessage; body: string; mode: 'queue' | 'steer'; createdAt: string
+  /** Durable text-only downgrade/individual omissions, and prior body digests for remote identity reconciliation. */
+  imageFallback?: true; omittedImageIds?: string[]; priorBodyDigests?: string[]
   acceptedAt?: string; consumedAt?: string; removedAt?: string; error?: string
   contextRevision?: string; promptRevision?: number; noticeIds?: string[]
   queuedAt?: string; queueEpoch?: number

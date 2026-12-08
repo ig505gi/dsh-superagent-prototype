@@ -253,6 +253,11 @@ it('returns where a reply stands: sent, or dropped when its conversation can no 
   expect(await reply('修好了。')).toEqual({ status: 'sent' })
   vi.mocked(Commands.prototype.lark).mockRejectedValue(new CliError('the message was withdrawn', 230011))
   expect(await reply('修好了，请看 PR。')).toEqual({ status: 'dropped' })
+  // Attachments on text-only channels are rejected in the tool, before the outbox creates another receipt.
+  const before = h.runtime.store.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n
+  await expect(h.runTool(h.runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'Evidence', attachment_ids: ['abcdef'] }))
+    .rejects.toMatchObject({ code: 'attachmentUnsupported' })
+  expect(h.runtime.store.db.prepare('SELECT COUNT(*) AS n FROM outbox').get()?.n).toBe(before)
 })
 
 it('checks an acknowledgement against the IM word limit, not a character count', async () => {

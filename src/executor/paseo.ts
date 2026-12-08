@@ -5,7 +5,7 @@ import type { Agent } from '../runtime/types.ts'
 import { mkdir, readdir, realpath, stat } from 'node:fs/promises'
 import { retireOwned } from '../infra/retention.ts'
 import { dirname, join } from 'node:path'
-import { isFrontdeskSource, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+import { isFrontdeskSource, key, latestAssignment, latestReport, liveTicket, runningAssignment, storedImages, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -17,6 +17,7 @@ import { executionRoot, type Variable } from '../app/execution-environment.ts'
 import type { Sessions } from '../app/sessions.ts'
 import { WorktreeNameSchema } from '../app/assessment.ts'
 import { resultRelay } from '../app/notices.ts'
+import { imagesOf, triggerMedia } from '../app/trigger-media.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { cancelled, collectJob, killJobs, runningJobs, stopBackground, stopSubagents, until, untilQuiet } from './background.ts'
 import { ManagedProviderError } from '../runtime/failures.ts'
@@ -144,7 +145,7 @@ const capped = (text: string, limit: number, read: string) =>
  */
 export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger) {
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
-    ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
+    ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...link, ...triggerMedia(trigger), ...(note ? { routing_note: note } : {}),
     ...(isFrontdeskSource(trigger.source) ? { reply_available: !!trigger.channel, conversation: trigger.meta.context ?? [],
       ...(typeof trigger.meta.answerToQuestion === 'string' ? { answering: { ticket_id: trigger.meta.answerToTicket,
         question: trigger.meta.answerToQuestion } } : {}) } : {}),
@@ -152,7 +153,7 @@ export function triggerMessage(trigger: Trigger, link: { source_url?: string; so
 }
 /** Formats a peer trigger from the ticket's acceptance batch with author, timestamp, 160-character preview, and read resource path. */
 export const batchLine = (trigger: Trigger) => ({ trigger_id: trigger.id, from: trigger.actor.id, at: trigger.at,
-  preview: trigger.text.replace(/\s+/g, ' ').slice(0, 160), read: `trigger/${trigger.id}` })
+  preview: trigger.text.replace(/\s+/g, ' ').slice(0, 160), read: `trigger/${trigger.id}`, ...triggerMedia(trigger) })
 /** Returns the other triggers in a ticket's origin batch (excluding the primary `origin.triggerId`), oldest first. */
 export const batchOf = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger[] => ticket.origin.triggerIds
   .filter(id => id !== ticket.origin.triggerId).flatMap(id => host.store.triggers.get(id) ?? [])
@@ -377,8 +378,10 @@ export class PaseoExecutor implements Executor {
     const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note) : undefined
     const message = inputMessage(input, trigger)
     if (message === undefined) return
-    const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify(capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id))) : message
-    await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live)
+    const source = input.kind === 'trigger' ? this.host.store.triggers.get(input.triggerId) : undefined
+    const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify({ ...capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id)),
+      ...(source ? triggerMedia(source) : {}) }) : message
+    await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live, undefined, storedImages(source?.meta.images))
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
   private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
@@ -498,7 +501,7 @@ export class PaseoExecutor implements Executor {
     const { text: brief, chars, read } = capped(assignmentText, ASSIGNMENT_CHARS, `ticket/${ticket.id}/assignment`)
     const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
     if (!current()) return
-    const batch = told ? [] : batchOf(this.host, ticket).map(batchLine)
+    const peers = told ? [] : batchOf(this.host, ticket), batch = peers.map(batchLine)
     const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried })
       : JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
         ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
@@ -506,7 +509,8 @@ export class PaseoExecutor implements Executor {
     const requestId = later ? `assignment:${ticket.id}:${assignment.id}` : first
     await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
       () => { if (!current()) throw new Error('Launch authorization changed before worker delivery') },
-      () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
+      () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) },
+      told ? [] : imagesOf([...source ? [source] : [], ...peers.slice().reverse()]))
     this.host.engine.assignmentStarted(ticket.id, assignment.id)
   }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */

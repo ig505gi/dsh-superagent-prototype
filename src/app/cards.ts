@@ -1,16 +1,18 @@
 /** Compact, bounded model-facing projections of triggers, tickets, threads, and decisions; full texts stay behind readable resources. */
-import { isFrontdeskSource, latestReport, reasonText, threadKey, ticketStage, type Decision, type Mandate, type Thread, type Ticket, type TicketInput,
+import { isFrontdeskSource, latestReport, reasonText, reportImages, storedImages, threadKey, ticketStage, type Decision, type Mandate, type Thread, type Ticket, type TicketInput,
   type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { pullOf } from '../sources/github-pull.ts'
 import { mergeRequestsOf } from '../sources/gitlab-mr.ts'
 import { batchLine, inputResource } from '../executor/paseo.ts'
+import { triggerMedia } from './trigger-media.ts'
+import { reportAttachmentReads } from './report-attachments.ts'
 
 /** Collapses whitespace and truncates text for display previews while keeping code, angle brackets, and links intact for model readers. */
 export function preview(text: string): string { return text.replace(/\s+/g, ' ').slice(0, 160) }
 export function triggerCard(trigger: Trigger, disposition?: TriggerDisposition) {
   return { trigger_id: trigger.id, source: trigger.source, ...(trigger.url ? { source_url: trigger.url } : {}), actor: trigger.actor.id, thread: threadKey(trigger.threads[0]!), human: trigger.human, at: trigger.at,
     ...(isFrontdeskSource(trigger.source) ? { reply_available: !!trigger.channel } : {}),
-    preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}`,
+    preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}`, ...triggerMedia(trigger),
     ...(disposition ? { disposition: { ...(disposition.filtered ? { filtered: reasonText(disposition.filtered) } : {}),
       ...(disposition.decisionId ? { decision_id: disposition.decisionId } : {}),
       delivered_to: disposition.fanout } } : {}) }
@@ -49,9 +51,10 @@ export function inputLine(ticket: Ticket, input: TicketInput, worker = false) {
   return { kind: input.kind, at: input.at, ...names, ...ticket.undelivered.includes(input.id) ? { undelivered: true } : {} }
 }
 export function assignmentLine(ticket: Ticket, item: Ticket['assignments'][number]) {
+  const attachments = reportAttachmentReads(ticket.id, storedImages(item.report?.attachments))
   return { id: item.id, state: item.state, at: item.createdAt, ...(item.endedReason ? { ended_reason: reasonText({ code: item.endedReason }) } : {}),
     ...(item.report ? { report: { state: item.report.state, at: item.report.at, preview: preview(item.report.summary).slice(0, 100),
-      chars: item.report.summary.length, read: `ticket/${ticket.id}/report/${item.id}` } } : {}) }
+      chars: item.report.summary.length, read: `ticket/${ticket.id}/report/${item.id}`, ...(attachments.length ? { attachments } : {}) } } : {}) }
 }
 export function newestPage<T, L>(items: readonly T[], offset: number, size: number, line: (item: T) => L, next: string) {
   const newest = items.slice().reverse()
@@ -63,10 +66,11 @@ export interface TicketThread { thread: string; context?: true; bound?: true }
 export function ticketDetails(ticket: Ticket, threads: TicketThread[], batch: readonly Trigger[], worker = false) {
   // Drop card preview because the latest report's preview is already shown on the first assignment entry.
   const { preview: _preview, ...card } = ticketCard(ticket)
+  const attachments = reportAttachmentReads(ticket.id, reportImages(ticket))
   return { ...card, trigger_id: ticket.origin.triggerId, ...batch.length ? { batch: batch.map(batchLine) } : {},
     ...worker ? {} : { decision_id: ticket.decisionId }, threads, directory: ticket.execution?.directory,
     scope: ticket.mandate.scope, requested_by: ticket.mandate.actor.id,
-    assignments: newestPage(ticket.assignments, 0, ASSIGNMENTS, item => assignmentLine(ticket, item), `ticket/${ticket.id}/assignments`),
+    ...(attachments.length ? { attachments } : {}), assignments: newestPage(ticket.assignments, 0, ASSIGNMENTS, item => assignmentLine(ticket, item), `ticket/${ticket.id}/assignments`),
     inputs: newestPage(ticket.inputs, 0, INPUTS, input => inputLine(ticket, input, worker), `ticket/${ticket.id}/inputs`),
     assignment: `ticket/${ticket.id}/assignment`, result: `ticket/${ticket.id}/result`, transcript: `ticket/${ticket.id}/transcript` }
 }

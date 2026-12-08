@@ -1,8 +1,8 @@
 /** The Engine's messages to Channels, each by the rule that allows it. */
 import { frontdeskAnswerId, key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { isFrontdeskSource, isReadOnlyInvestigation, latestAssignment, liveTicket, ticketOutcome } from './model.ts'
-import type { ChannelRef, Ticket, Trigger } from './model.ts'
+import { isAttachmentId, isFrontdeskSource, isReadOnlyInvestigation, latestAssignment, liveTicket, reportImages, storedImages, ticketOutcome } from './model.ts'
+import type { Attention, ChannelRef, StoredImageRef, Ticket, Trigger } from './model.ts'
 import type { ReplyStatus } from './ports.ts'
 import { EnginePart } from './part.ts'
 
@@ -13,7 +13,7 @@ import { EnginePart } from './part.ts'
  */
 export type ReplyRequest =
   | { purpose: 'acknowledgement'; ticketId: string; triggerId: string; text: string }
-  | { purpose: 'answer' | 'result' | 'attention'; ticketId?: string; triggerId?: string; question?: string; text: string }
+  | { purpose: 'answer' | 'result' | 'attention'; ticketId?: string; triggerId?: string; question?: string; text: string; attachmentIds?: readonly string[] }
 /** A queued message: its id, whether it went out, and whether an earlier request had queued it already. */
 export interface Reply { id: string; status: ReplyStatus; reused: boolean }
 
@@ -46,7 +46,9 @@ export class Replies extends EnginePart {
     if (trigger.channel && trigger.human) this.options.outbox.send({ id: key('ack', trigger.id), channel: trigger.channel, text, kind: 'acknowledgement', ticketId })
   }
   /** Withdraw a ticket's question for a person from the outbox, unless it went out already. */
-  withdrawAttention(attentionId: string): void { this.options.outbox.withdraw(key('attention-reply', attentionId)) }
+  withdrawAttention(attention: Attention): void {
+    for (const id of new Set([key('attention-reply', attention.id), ...attention.replyIds ?? []])) this.options.outbox.withdraw(id)
+  }
   private acknowledge(request: Extract<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
     const ticket = this.require(request.ticketId)
     if (isReadOnlyInvestigation(ticket.mandate) && request.triggerId === ticket.origin.triggerId) throw new UserError('investigationResultOnly')
@@ -65,6 +67,8 @@ export class Replies extends EnginePart {
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }
   }
   private answer(request: Exclude<ReplyRequest, { purpose: 'acknowledgement' }>): Reply {
+    if ((request.attachmentIds?.length ?? 0) > 6) throw new UserError('attachmentLimit', { limit: '6' })
+    const ids = [...new Set(request.attachmentIds ?? [])]
     const trigger = request.triggerId ? this.repo.triggers.get(request.triggerId) : undefined
     if (request.triggerId && !trigger) throw new UserError('unknownTrigger')
     const ticket = request.ticketId ? this.require(request.ticketId)
@@ -86,29 +90,68 @@ export class Replies extends EnginePart {
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
     const directAnswer = request.purpose === 'answer' && trigger && isFrontdeskSource(trigger.source) && !ticket
-    let id = investigationResult ? key('investigation-result', ticket!.id)
-      : attention ? key('attention-reply', attention.id) : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
+    const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
+    const channel = investigationResult ? this.source(ticket!)?.channel
+      : request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined)
+    if (!channel || investigationResult && (channel.source !== 'paseo' || channel.address.agentId !== ticket!.mandate.basis.row)) throw new UserError('noChannel')
+    // A result goes to the ticket's origin; an arbitrary trigger supplied with it grants no attachment access.
+    const attachmentTrigger = request.purpose === 'answer' ? trigger : request.purpose === 'attention' ? asker : undefined
+    const attachments = ids.length ? this.resolveAttachments(channel, ticket, attachmentTrigger, ids) : []
+    if (ids.length && request.purpose === 'answer' && ticket && trigger && !this.reaches(ticket, trigger, false)) {
+      throw new UserError('attachmentNotOwned')
+    }
+    const sortedIds = ids.slice().sort()
+    const target = request.purpose === 'result' && ids.length ? ticket!.id : trigger?.id ?? ticket?.id ?? ''
+    let id = investigationResult ? key('investigation-result', ticket!.id, ...sortedIds)
+      : attention ? key('attention-reply', attention.id, ...sortedIds) : key('reply', target, request.text, ...sortedIds)
     if (directAnswer) {
-      // Keep one direct frontdesk answer per human message across retries, including rephrased model replies.
+      // Keep one direct frontdesk answer per human message and image set across rephrased retries.
       // Preserve a matching receipt written by an older version as well.
-      const stable = frontdeskAnswerId(trigger)
+      const stable = frontdeskAnswerId(trigger, ids)
       if (this.options.outbox.status(stable) !== undefined || this.options.outbox.status(id) === undefined) id = stable
     }
     const existing = this.options.outbox.status(id)
     // These responses have one durable user-facing result, even when the router rephrases it.
     if ((investigationResult || directAnswer) && existing) return { id, status: existing, reused: true }
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
+      || this.options.outbox.answered?.(ticket.id, trigger.id, request.text)
     if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
-    const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined
-    const channel = investigationResult ? this.source(ticket!)?.channel
-      : request.purpose === 'answer' ? trigger!.channel : asker?.channel ?? (ticket ? this.sourceChannel(ticket) : undefined)
-    if (!channel || investigationResult && (channel.source !== 'paseo' || channel.address.agentId !== ticket!.mandate.basis.row)) throw new UserError('noChannel')
-    this.options.outbox.send({ id, channel, text: request.text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {} })
+    this.options.outbox.send({ id, channel, text: request.text, kind: 'reply', ...ticket ? { ticketId: ticket.id } : {},
+      ...(request.purpose === 'answer' && trigger ? { answerTo: trigger.id } : {}), ...(attachments.length ? { attachments } : {}) })
+    if (ticket && attention && attachments.length && !attention.replyIds?.includes(id)) {
+      attention.replyIds = [...attention.replyIds ?? [], id]
+      this.repo.tickets.save(ticket)
+    }
     if (request.purpose === 'answer' && ticket && trigger && ticket.answers?.includes(trigger.id)) {
       ticket.answers = ticket.answers.filter(item => item !== trigger.id)
       this.repo.tickets.save(ticket)
     }
     return { id, status: this.options.outbox.status(id) ?? 'pending', reused: existing !== undefined }
+  }
+  private resolveAttachments(channel: ChannelRef, ticket: Ticket | undefined, trigger: Trigger | undefined, ids: readonly string[]): StoredImageRef[] {
+    const access = this.options.replyAttachments
+    const unsupported = () => new UserError('attachmentUnsupported', { source: channel.source })
+    if (!access?.supports(channel)) throw unsupported()
+    const allowed = new Map([...(ticket ? reportImages(ticket) : []), ...storedImages(trigger?.meta.images)].map(ref => [ref.id, ref]))
+    const images = ids.map(id => {
+      if (!isAttachmentId(id)) throw new UserError('unknownAttachment')
+      const ref = allowed.get(id)
+      if (!ref) throw new UserError('attachmentNotOwned')
+      return ref
+    })
+    if (!access.supports(channel, images)) throw unsupported()
+    const totalLimit = Math.min(20_000_000, access.imageLimits.maxMessageImageBytes)
+    const singleLimit = Math.min(10_000_000, access.imageLimits.maxImageBytes)
+    let bytes = 0
+    for (const image of images) {
+      const size = access.size(image.id)
+      if (size === undefined) throw new UserError('unknownAttachment')
+      const imageBytes = Math.max(image.bytes, size)
+      if (imageBytes > singleLimit) throw new UserError('attachmentLimit', { limit: `${singleLimit} bytes per image` })
+      bytes += imageBytes
+      if (bytes > totalLimit) throw new UserError('attachmentLimit', { limit: `${totalLimit} bytes total` })
+    }
+    return images
   }
   /** The conversation a ticket started in: its origin Trigger's Channel, else its first Channel. */
   private sourceChannel(ticket: Ticket): ChannelRef | undefined { return this.source(ticket)?.channel ?? ticket.channels[0] }

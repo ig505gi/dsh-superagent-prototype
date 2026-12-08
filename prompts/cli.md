@@ -10,7 +10,7 @@ Start with lark-cli <domain> --help, schema <service.resource.method>, or skills
 Follow root_id, parent_id, thread_id, forwarded message IDs and document URLs recursively as relevant, tracking visited IDs.
 im +messages-mget expands merged forwards; im +threads-messages-list pages replies.
 Check truncations and pagination rather than assuming a returned bundle is complete.
-For attachments inspect command help, then download relevant resources locally and use read/read_image when supported by the selected model.
+For source attachments inspect command help, download relevant resources and use superagent_image for supported images. For stored images follow their orchestrator_read resource.
 Discover docs/wiki/drive commands on demand.
 Write large CLI output to a local file and read selected ranges; avoid dumping whole histories.
 Check exit codes and ok, preserve source IDs and timestamps, and report unavailable content honestly.

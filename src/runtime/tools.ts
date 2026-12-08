@@ -6,6 +6,8 @@ import type { PaseoRuntime } from './paseo.ts'
 import type { Binding } from './state.ts'
 import { bundledSkills } from '../app/skill-files.ts'
 import { withToolAuthority } from './authority.ts'
+import { IMAGE_MEDIA_TYPES } from '../core/model.ts'
+import { IMAGE_EXTENSIONS } from '../infra/image.ts'
 
 const schemas = {
   superagent_shell: z.object({ command: z.string().min(1), description: z.string().optional(), timeoutMs: z.number().int().min(0).optional(), run_in_background: z.boolean().optional() }).strict(),
@@ -108,8 +110,10 @@ export async function executeManagedTool(runtime: PaseoRuntime, binding: Binding
     case 'superagent_image': {
       const value = args as z.infer<typeof schemas.superagent_image>, path = resolve(binding.cwd, value.path), file = await stat(path)
       if (!file.isFile() || file.size > 10_000_000) throw new Error('Image is not a regular file within the byte limit')
-      const mime: Record<string, string> = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' }
-      const mediaType = mime[extname(path).toLowerCase()]; if (!mediaType) throw new Error('Unsupported image format')
+      // Keep absolute local image paths available, including the private temporary files from superagent-tool.
+      const extension = extname(path).slice(1).toLowerCase()
+      const mediaType = extension === 'jpeg' ? 'image/jpeg' : IMAGE_MEDIA_TYPES.find(type => IMAGE_EXTENSIONS[type] === extension)
+      if (!mediaType) throw new Error('Unsupported image format')
       return { path, media_type: mediaType, bytes: file.size, imageContent: { type: 'image', mimeType: mediaType, data: (await readFile(path, { signal })).toString('base64') } }
     }
     case 'superagent_web_fetch': { const value = args as z.infer<typeof schemas.superagent_web_fetch>; return { url: value.url, text: plain(await page(value.url, signal)).slice(0, value.max_chars) } }

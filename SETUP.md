@@ -2,6 +2,8 @@
 
 Superagent needs Node, pnpm, Git and a local Paseo daemon. In Paseo, create an Agent Profile for assessment and one for execution. Both can use any available provider that supports shell commands. The providers can differ.
 
+Git 2.26 or newer is required for `git config --show-scope`.
+
 ## Build from GitHub
 
 Choose the GitHub repository and revision that contain the release. Install the Node and pnpm versions listed in package.json.
@@ -84,4 +86,15 @@ Test login, one harmless ticket per project, the real Paseo conversation, its re
 
 **交给配置人员的信息**为目标实例、群 openConversationId、允许发起工作的成员 userId，以及服务上两个凭据文件的路径。密钥原文保存在服务端。服务从回调取得 robotCode，并在需要回群时获取应用 accessToken。
 
-群入口接收指定群中 @ 机器人的文字及富文本中的文字。追问可引用同一成员在该群最近四次提及和已送达的直接回答。此次接入不读取私聊、普通群聊记录或图片内容。每次回群都使用应用机器人接口，工单隔天完成也可回复。钉钉群发接口未提供客户端幂等键。若钉钉已收下消息而发送方丢失响应，重试有可能在群里显示两条。[机器人收消息](https://open.dingtalk.com/document/development/robot-message-type) · [群消息发送接口](https://open.dingtalk.com/document/development/the-robot-sends-a-group-message)
+群入口接收指定群中 @ 机器人的文字、图片、富文本和引用消息。调度员可读取该机器人已收到的同群历史及已送达的直接回答，包括不同发送者的消息。私聊和机器人未收到的普通群聊记录不在此范围。
+
+### 图片验收和回发
+
+- 在钉钉应用权限中确认机器人消息文件下载、媒体文件上传及群消息发送接口可用。下载和上传共用 v1.0 OAuth 凭据。
+- 执行器将自己生成、适合在原群展示的验收截图放进工单目录，通过 `orchestrator_report` 的 `screenshots` 参数提交相对路径。每次最多 6 张，单张 10 MB、合计 20 MB，支持 PNG、JPEG、GIF、WebP。路径或图片无效时整份报告失败。
+- 调度员收到报告时可直接看图（最多 4 张，单张 4 MB、合计 8 MB），其余图片可用报告中的 `ticket/<id>/attachment/<id>` 读取。回群时使用 `orchestrator_reply` 的 `attachment_ids`，最多 6 张 PNG、JPEG 或 GIF。只允许当前工单报告的图片或所回复消息的图片；其他来源暂不支持附件回发。钉钉群收到的图片不能自动复制到 GitLab MR、PR 或 Issue。
+- 回发使用钉钉媒体上传换取 media_id，再发送一条 Markdown 群消息。首次真实群验收时，确认文字和图片均在同一条消息中正确显示；如客户端不渲染 media_id，代码中另备有 `sampleImageMsg` 发送接口。
+
+每次回群都使用应用机器人接口，工单隔天完成也可回复。钉钉群发接口未提供客户端幂等键。若钉钉已收下消息而发送方丢失响应，重试有可能在群里显示两条。[机器人收消息](https://open.dingtalk.com/document/development/robot-message-type) · [群消息发送接口](https://open.dingtalk.com/document/development/the-robot-sends-a-group-message)
+
+附件文件保存在实例的 `stateDir/attachments`。离线维护时可在持有实例状态锁、没有进行中的读写操作的情况下显式调用 `retireUnusedAttachments`，将超过 30 天且没有活跃引用的文件移入 `retired-attachments`。服务不会定时自动回收附件。

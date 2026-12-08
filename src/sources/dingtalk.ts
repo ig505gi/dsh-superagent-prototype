@@ -1,15 +1,14 @@
 /** DingTalk application bot: Stream intake and outbound group messages. */
 import type { Context } from '../runtime/context.ts'
 import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from 'dingtalk-stream'
-import { readFile } from 'node:fs/promises'
-import { isAbsolute } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
-import type { OutboundMessage } from '../core/index.ts'
+import { isAttachmentId, type ChannelRef, type OutboundMessage } from '../core/index.ts'
 import { frontdeskThreadContext } from './admission-context.ts'
 import { receiveDingtalk } from './dingtalk-trigger.ts'
+import { DINGTALK_ATTACHMENT_TYPES, dingtalkAuth, dingtalkCredentials, dingtalkRequest, permanentDingtalkFailure, uploadDingtalkImage, type DingtalkAccount } from './dingtalk-media.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
-import type { SourceKind } from './kind.ts'
+import { PermanentAttachmentError, type SourceChannelHost, type SourceKind } from './kind.ts'
 
 export { dingtalkTrigger, pendingThread, receiveDingtalk } from './dingtalk-trigger.ts'
 
@@ -18,46 +17,59 @@ const ConfigSchema = z.object({ groups: z.array(z.object({ id: z.string().trim()
   .refine(groups => new Set(groups.map(group => group.id)).size === groups.length, 'Duplicate group IDs').default([]) }).strict()
 export type DingtalkConfig = z.infer<typeof ConfigSchema>
 
-async function readCredential(name: 'DINGTALK_CLIENT_ID' | 'DINGTALK_CLIENT_SECRET'): Promise<string | undefined> {
-  const fileName = `${name}_FILE`
-  const inline = process.env[name], file = process.env[fileName]
-  if (file === undefined) return inline?.trim()
-  if (inline !== undefined) throw new Error(`Set only one of ${name} and ${fileName}`)
-  if (!isAbsolute(file)) throw new Error(`${fileName} must be an absolute path`)
-  let value: string
-  try { value = (await readFile(file, 'utf8')).replace(/\r?\n$/, '') }
-  catch { throw new Error(`Cannot read ${fileName}`) }
-  if (!value.trim()) throw new Error(`${fileName} is empty`)
-  return value
-}
-
-async function credentials(): Promise<{ clientId: string; clientSecret: string } | undefined> {
-  const [clientId, clientSecret] = await Promise.all([readCredential('DINGTALK_CLIENT_ID'), readCredential('DINGTALK_CLIENT_SECRET')])
-  return clientId && clientSecret ? { clientId, clientSecret } : undefined
-}
-
 /** Send via the application bot API so a long-running ticket does not depend on a temporary session webhook. */
-export async function sendDingtalk(_host: Pick<SourceContext, 'commands'>, message: OutboundMessage): Promise<'sent' | 'gone'> {
-  const account = await credentials(), { conversationId, robotCode } = message.channel.address
+export async function sendDingtalk(host: SourceChannelHost, message: OutboundMessage): Promise<'sent' | 'gone'> {
+  const account = await dingtalkCredentials(), { conversationId, robotCode } = message.channel.address
   if (!account || !conversationId || !robotCode) throw new Error('DingTalk bot credentials or group address are unavailable')
-  const request = async (url: string, body: unknown, accessToken?: string): Promise<unknown> => {
-    const response = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(20_000),
-      headers: { 'content-type': 'application/json', ...(accessToken ? { 'x-acs-dingtalk-access-token': accessToken } : {}) }, body: JSON.stringify(body) })
-      .catch(() => { throw new Error('DingTalk request failed') })
-    if (!response.ok) throw new Error(`DingTalk request failed with HTTP ${response.status}`)
-    try { return await response.json() } catch { throw new Error('DingTalk returned invalid JSON') }
+  const authenticate = dingtalkAuth(account)
+  let text = message.text.trim() ? message.text : '任务通知'
+  if (message.ticketId) text += `\n\n如需追问，请 @ 机器人发送：回复工单 ${message.ticketId.slice(0, 8)}：<你的回答>`
+  const images = message.attachments ?? []
+  if (images.length) {
+    const storage = host.attachments
+    if (!storage || images.length > 6 || images.some(image => !isAttachmentId(image.id)
+      || !DINGTALK_ATTACHMENT_TYPES.some(type => type === image.mediaType))) throw new PermanentAttachmentError('DingTalk image attachments are unavailable or unsupported')
+    let bytes = 0
+    for (const image of images) {
+      const data = await storage.read(image.id).catch(error => {
+        if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+          throw new PermanentAttachmentError('A DingTalk image attachment is unavailable')
+        }
+        throw error
+      })
+      bytes += data.byteLength
+      if (data.byteLength > storage.imageLimits.maxImageBytes || bytes > Math.min(20_000_000, storage.imageLimits.maxMessageImageBytes)) {
+        throw new PermanentAttachmentError('DingTalk image byte limit exceeded')
+      }
+      const mediaId = await uploadDingtalkImage(account, image, data, authenticate)
+      const alt = image.name.replace(/[\[\]()\\\p{Cc}\p{Cf}]/gu, ' ').trim() || '图片'
+      text += `\n\n![${alt}](${mediaId})`
+    }
   }
-  const token = z.looseObject({ accessToken: z.string().min(1) }).parse(await request('https://api.dingtalk.com/v1.0/oauth2/accessToken',
-    { appKey: account.clientId, appSecret: account.clientSecret })).accessToken
-  const text = message.ticketId ? `${message.text}\n\n如需追问，请 @ 机器人发送：回复工单 ${message.ticketId.slice(0, 8)}：<你的回答>` : message.text
-  z.looseObject({ processQueryKey: z.string().min(1) }).parse(await request('https://api.dingtalk.com/v1.0/robot/groupMessages/send',
-    { robotCode, openConversationId: conversationId, msgKey: 'sampleMarkdown', msgParam: JSON.stringify({ title: '任务通知', text }) }, token))
+  try { return await authenticate(token => sendGroupMessage(token, message.channel, 'sampleMarkdown', { title: '任务通知', text })) }
+  catch (error) {
+    if (images.length && permanentDingtalkFailure(error)) throw new PermanentAttachmentError('DingTalk permanently rejected the image reply')
+    throw error
+  }
+}
+
+async function sendGroupMessage(token: string, channel: ChannelRef, msgKey: string, params: Record<string, string>): Promise<'sent'> {
+  const { conversationId, robotCode } = channel.address
+  if (!conversationId || !robotCode) throw new Error('DingTalk group address is unavailable')
+  const result = await dingtalkRequest('robot/groupMessages/send',
+    { robotCode, openConversationId: conversationId, msgKey, msgParam: JSON.stringify(params) }, token)
+  if (!z.looseObject({ processQueryKey: z.string().min(1) }).safeParse(result).success) throw new Error('DingTalk returned no send receipt')
   return 'sent'
+}
+
+/** Alternative image-only message for a client that cannot render a Markdown media ID. */
+export function sendDingtalkImageMessage(token: string, channel: ChannelRef, mediaId: string): Promise<'sent'> {
+  return sendGroupMessage(token, channel, 'sampleImageMsg', { photoURL: mediaId })
 }
 
 export const dingtalkKind: SourceKind<DingtalkConfig> = {
   kind: SOURCE, title: { zh: '钉钉', en: 'DingTalk' },
-  description: { zh: '接收指定群里 @ 机器人的文本消息。', en: 'Receives text messages mentioning the bot in configured groups.' },
+  description: { zh: '接收指定群里 @ 机器人的文字和图片消息。', en: 'Receives text and image messages mentioning the bot in configured groups.' },
   schema: ConfigSchema,
   fields: [{ key: 'groups', type: 'rows', label: { zh: '接收的群', en: 'Groups' }, columns: [
     { key: 'id', type: 'text', label: { zh: '群会话 ID', en: 'Conversation ID' } },
@@ -66,7 +78,7 @@ export const dingtalkKind: SourceKind<DingtalkConfig> = {
   health: ['dingtalk'],
   scope: ({ meta }, config) => config.groups.some(group => group.id === meta.chatId)
     ? { listened: true, observed: false, row: String(meta.chatId) } : { listened: false, reason: 'chat_not_allowed' },
-  channel: { allowed: (address, config) => config.groups.some(group => group.id === address.conversationId), send: sendDingtalk,
+  channel: { allowed: (address, config) => config.groups.some(group => group.id === address.conversationId), send: sendDingtalk, attachmentTypes: DINGTALK_ATTACHMENT_TYPES,
     link: () => ({ url: '', label: { zh: '钉钉群', en: 'DingTalk group' } }) },
   threadContext: frontdeskThreadContext,
   policy: {
@@ -81,8 +93,8 @@ export const dingtalkKind: SourceKind<DingtalkConfig> = {
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   await ctx.ready
   if (!ctx.configured()) { ctx.report(SOURCE, health('paused', 'setupPending')); return }
-  let account: Awaited<ReturnType<typeof credentials>>
-  try { account = await credentials() }
+  let account: DingtalkAccount | undefined
+  try { account = await dingtalkCredentials() }
   catch (error) {
     if (!signal.aborted) ctx.report(SOURCE, { state: 'error', detail: (error as Error).message })
     return
@@ -105,7 +117,7 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
             if (signal.aborted || current !== client) return
             let input: unknown
             try { input = JSON.parse(event.data) } catch { /* Discard malformed callbacks and acknowledge them. */ }
-            await receiveDingtalk(ctx, input)
+            await receiveDingtalk(ctx, input, { account, signal })
             if (current.connected) {
               current.socketCallBackResponse(event.headers.messageId, null)
               ctx.report(SOURCE, { state: 'ready', detail: 'DingTalk Stream connected', at: new Date().toISOString() })

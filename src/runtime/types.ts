@@ -1,6 +1,8 @@
 /** Application session, tool, and process contracts used by the Paseo runtime. */
 import { randomUUID } from 'node:crypto'
 import type { RoleModel } from '../policy.ts'
+import type { ImageMediaType } from '../core/model.ts'
+export type { ImageMediaType } from '../core/model.ts'
 export type SessionId = string
 export const SessionId = (value: string): SessionId => value
 export type MessageId = string
@@ -13,7 +15,6 @@ export type ContentBlock = { type: 'text'; text: string } | { type: 'reasoning';
   | { type: 'image'; attachment: ImageAttachmentRef }
 export interface UserMessage { id: string; role: 'user'; content: ContentBlock[]; source: MessageSource }
 export const freezeMessage = <T extends UserMessage>(message: T): T => Object.freeze(message)
-export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
 export interface ImageAttachmentRef { id: string; mediaType: ImageMediaType; name?: string; path?: string }
 export interface AssistantMessage { role: 'assistant'; content: ContentBlock[]; source: MessageSource & { provider?: string; model?: string } }
 export const createUserMessage = (value: Omit<UserMessage, 'id' | 'role'> & { id?: string }): UserMessage => ({ ...value, id: value.id ?? randomUUID(), role: 'user' })

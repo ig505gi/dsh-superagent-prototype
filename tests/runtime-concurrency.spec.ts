@@ -221,7 +221,7 @@ it('returns direct frontdesk answers after an ignore decision, once even if the 
   } finally { reopened.close() }
 })
 
-it('answers a group mention without a ticket and gives its follow-up only this member’s conversation in that group', async () => {
+it('answers a group mention without a ticket and gives follow-ups the conversation across senders in the same group', async () => {
   const send = vi.fn(async () => 'sent' as const), settings = h.runtime.store.settings()
   h.runtime.sources.register({ ...dingtalkKind, channel: { ...dingtalkKind.channel!, send } })
   h.runtime.store.saveSettings({ ...settings,
@@ -252,7 +252,8 @@ it('answers a group mention without a ticket and gives its follow-up only this m
   const otherMember = await mention('three', '另一个人的问题', 'group-a', 'bob')
   expect(card(otherMember)).toBeUndefined()
   const followup = await mention('four', '请举个例子。')
-  expect(card(followup)?.conversation).toEqual([{ id: 'one', from: 'alice', at: h.runtime.store.triggers.get(first)!.at, text: '什么是同比？', reply: text }])
+  expect(card(followup)?.conversation).toEqual([{ id: 'one', from: 'alice', at: h.runtime.store.triggers.get(first)!.at, text: '什么是同比？', reply: text },
+    { id: 'three', from: 'bob', at: h.runtime.store.triggers.get(otherMember)!.at, text: '另一个人的问题' }])
   expect(h.runtime.store.tickets.list()).toHaveLength(0)
 })
 

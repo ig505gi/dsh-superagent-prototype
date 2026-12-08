@@ -229,10 +229,13 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         purpose: z.enum(['answer', 'result', 'attention']),
         human_action: z.string().trim().min(1).optional().describe('Required for attention: the ticket\'s current attention question.'),
         text: z.string().min(1).max(20000),
+        // Replies checks count and ownership together, returning structured UserErrors before enqueue.
+        attachment_ids: z.array(z.string()).optional().describe('Up to 6 image IDs from this ticket report or the original human message being answered; DingTalk supports PNG, JPEG and GIF.'),
       }).strict(),
       execute: async args => {
         const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
-          ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}) })
+          ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}),
+          ...(args.attachment_ids ? { attachmentIds: args.attachment_ids } : {}) })
         await host.sendReplies()
         return { status: host.store.replyStatus(reply.id) ?? reply.status }
       },

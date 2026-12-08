@@ -3,6 +3,7 @@ import type { EffectKind } from '../src/app/effects.ts'
 import { en, zh, type DshSuperagentKey } from '../src/client/locales.ts'
 import { reasonLabel, type T } from '../src/client/text.ts'
 import { REASONS, USER_ERRORS } from '../src/core/index.ts'
+import type { DropReason } from '../src/app/store.ts'
 
 const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort()
 
@@ -39,6 +40,15 @@ it('words every refusal the host words by code, in both languages', () => {
 
 it('has words for every reason code the core records', () => {
   expect(Object.keys(REASONS).filter(code => code !== 'said' && !(`reason.${code}` in zh))).toEqual([])
+})
+
+it('localizes every outbox drop reason, including permanently unavailable attachments', () => {
+  const reasons = { channelGone: true, channelIgnored: true, attachmentUnsupported: true } satisfies Record<DropReason, true>
+  for (const reason of Object.keys(reasons)) {
+    const key = `reason.${reason}` as DshSuperagentKey
+    expect(zh[key]).toBeTruthy()
+    expect(en[key]).toBeTruthy()
+  }
 })
 
 it('words the reasons agents read in the glossary\'s words: a sender on the list, a Thread', () => {

@@ -116,7 +116,7 @@ export function promptParts(config: PromptConfig, role: Role, environment?: stri
         .replaceAll('Load the Feishu skill for paginated history and edits/deletions.', 'DingTalk group history is limited to messages received by the bot.')
         .replaceAll('The host replies to the triggering message, so the reply already shows it; never repeat or quote it.', 'DingTalk sends a group message; include enough context to identify the request.')
         .replaceAll('This applies within an existing ticket without another mention.', 'In DingTalk groups, each message must mention the bot.')
-        .replaceAll('Feishu replies use the CLI Markdown-to-rich-text transport; GitHub comments support Markdown.', 'DingTalk group messages support Markdown.')
+        .replaceAll('Feishu replies use the CLI Markdown-to-rich-text transport; GitHub comments support Markdown.', 'DingTalk uses Markdown; only forward stored images through the reply tool.')
         .replaceAll('Use the originating Feishu thread; never guess a recipient or copy private material into GitHub.', 'Use the originating DingTalk group; never guess a recipient or copy private material into GitLab.')
         .replaceAll('The host can also recover a missing association by uniquely matching the PR head repository and branch to a live ticket.', 'Report the MR IID immediately; the host tracks only MRs already bound to a ticket.')
         .replaceAll('Follow CI and human review, fix actionable failures and deliver the PR.', 'Follow CI, fix actionable failures and deliver the MR. GitLab review comments are not automatically collected.')

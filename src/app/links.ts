@@ -73,5 +73,6 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
     ...handedBack.length ? { handed_back: handedBack } : {}, ...relatedTickets(candidate.tickets),
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),
     ...(frontdeskCwd ? { frontdesk_cwd: frontdeskCwd } : {}),
+    ...(primary.source === 'dingtalk' ? { history_read: `dingtalk/${primary.id}/history` } : {}),
     next_action: nextAction + (frontdesk ? ' For a frontdesk request needing no ticket, after deciding send the answer or question via orchestrator_reply purpose=answer with the original trigger_id.' : '') }
 }

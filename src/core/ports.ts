@@ -1,5 +1,5 @@
 /** Ports the core depends on. Sources, policies, assessors, executors, and channels are project-specific. */
-import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
+import type { Assignment, ChannelRef, Decision, DecisionKind, Mandate, MandateBasis, StoredImageRef, Strength, Thread, Ticket, TicketEndBy, TicketOutcome, Trigger }
   from './model.ts'
 import type { Reason } from './reasons.ts'
 
@@ -69,7 +69,12 @@ export interface Executor {
 }
 
 /** A message for a Channel; `ticketId` names the Ticket it is for, when there is one. */
-export interface OutboundMessage { id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string }
+export interface OutboundMessage {
+  id: string; channel: ChannelRef; text: string; kind: 'acknowledgement' | 'reply' | 'notice'; ticketId?: string
+  attachments?: readonly StoredImageRef[]
+  /** The human Trigger this answer addresses, including attachment variants of a direct frontdesk answer. */
+  answerTo?: string
+}
 /** A queued message waits (`pending`), went out (`sent`), or was dropped because its conversation can never receive it (`dropped`). */
 export type ReplyStatus = 'pending' | 'sent' | 'dropped'
 /** The messages queued for Channels; the Engine queues them inside its commands, and a sender delivers them later. */
@@ -78,8 +83,17 @@ export interface Outbox {
   send(message: OutboundMessage): void
   /** Whether a message was queued, and what became of it. */
   status(id: string): ReplyStatus | undefined
+  /** Whether this ticket already queued the same answer, allowing a supplement with different images. */
+  answered?(ticketId: string, triggerId: string, text: string): boolean
   /** Withdraw a message that has not gone out. */
   withdraw(id: string): void
+}
+
+/** Synchronous checks at the Engine's reply transaction boundary. */
+export interface ReplyAttachments {
+  supports(channel: ChannelRef, images?: readonly StoredImageRef[]): boolean
+  readonly imageLimits: { maxImageBytes: number; maxMessageImageBytes: number }
+  size(id: string): number | undefined
 }
 
 /** What the Engine reports after a change, by event type. */

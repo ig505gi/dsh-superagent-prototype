@@ -1,11 +1,12 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionId } from '../runtime/types.ts'
-import { UserError, isFrontdeskSource, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import { UserError, isFrontdeskSource, key, latestReport, reached, reportImages, runningAssignment, storedImages, threadKey, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/paseo.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
 import { feishuRef } from '../sources/feishu.ts'
 import { feishuTriggerId } from '../sources/feishu-trigger.ts'
+import { dingtalkContextMessage } from '../sources/dingtalk-context.ts'
 import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inputLine, newestPage, preview, textPage, threadCard, ticketCard,
   ticketDetails, triggerCard, type TicketThread } from './cards.ts'
 import { threadTitle } from './views/records.ts'
@@ -34,12 +35,15 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'ticket/<id>/assignments', holds: 'its assignments, newest first, with the start of each report', executor: true },
   { name: 'ticket/<id>/inputs', holds: 'its inputs, newest first', executor: true },
   { name: 'ticket/<id>/result', holds: 'its latest report', executor: true },
+  { name: 'ticket/<id>/attachment/<id>', holds: 'a report image, by its attachment ID', executor: true },
   { name: 'ticket/<id>/report/<id>', holds: 'the report of one of its assignments', executor: true },
   { name: 'ticket/<id>/transcript', holds: 'its Executor Session\'s messages, newest first', executor: true },
   { name: 'ticket/<id>/message/<n>', holds: 'one message of that transcript', executor: true },
   { name: 'ticket/<id>/input/<id>', holds: 'one input it was delivered', executor: true },
   { name: 'trigger/<id>', holds: 'a trigger\'s text, where it went, the message it replies to and the messages around it on its thread',
     executor: true },
+  { name: 'trigger/<id>/image/<id>', holds: 'one received image, by the attachment id listed by the trigger', executor: true },
+  { name: 'dingtalk/<trigger-id>/history', holds: 'earlier messages this bot received in the same DingTalk group and their sent direct replies, newest first' },
   { name: 'settings', holds: 'settings by block, each with the revision a save names: the small blocks whole, the Policy and the Source '
     + 'instances summarized' },
   { name: 'settings/<block>', holds: 'one settings block whole, as orchestrator_settings_save takes it: policy, eval, executor, pause or '
@@ -57,7 +61,7 @@ export const resourceGrammar = (executor: boolean): string => RESOURCES.filter(r
   .map(resource => `${resource.name}: ${resource.holds}`).join('; ')
 
 export interface ResourceHost {
-  readonly store: Pick<Store, 'get' | 'settings' | 'triggers' | 'tickets' | 'threads' | 'read' | 'decisions' | 'replyStatus'>
+  readonly store: Pick<Store, 'get' | 'settings' | 'triggers' | 'tickets' | 'threads' | 'read' | 'decisions' | 'replyStatus' | 'receipts'>
   readonly pages: TextCache
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'skills' | 'defaultChanged'>
   readonly commands: Commands
@@ -207,10 +211,26 @@ const ROUTES: readonly Route[] = [
     return sourcePage(read, 'feishu', () => feishuRead(commands, ref, read.resource, read.host.feishuPageSize()))
   }],
   ['github/', read => sourcePage(read, 'github', () => readGithub(read.host.commands.withSignal(read.signal), read.resource))],
+  ['dingtalk/', read => {
+    const host = main(read), [id, section, ...more] = read.rest.split('/')
+    if (!id || section !== 'history' || more.length) throw new Error('Unknown context resource')
+    const found = trigger(host, id), channel = found.channel
+    if (found.source !== 'dingtalk' || channel?.source !== 'dingtalk' || !channel.address.robotCode) throw new Error('A DingTalk group trigger is required')
+    return { trigger_id: found.id, group: channel.thread,
+      ...list(read, (offset, count) => host.store.read.recentByChannel('dingtalk', channel.thread, channel.address.robotCode!, found.at, found.id, count, offset)
+        .map(item => ({ trigger_id: item.id, ...dingtalkContextMessage(item, host.store.receipts.directAnswer(item)) }))) }
+  }],
   ['trigger/', async read => {
     const { host, rest, ticketId, offset, signal } = read
-    if (!rest || rest.includes('/')) throw new Error('Unknown context resource')
-    const found = trigger(host, rest, ticketId)
+    const [id, section, part, ...more] = rest.split('/')
+    if (!id || more.length || section !== undefined && (section !== 'image' || !part)) throw new Error('Unknown context resource')
+    const found = trigger(host, id, ticketId)
+    if (section === 'image') {
+      const image = storedImages(found.meta.images).find(ref => ref.id === part)
+      if (!image) throw new Error('Unknown image for this trigger')
+      return { attachment_id: image.id, media_type: image.mediaType, name: image.name, bytes: image.bytes, source: image.source,
+        image: { id: image.id, mediaType: image.mediaType, name: image.name } }
+    }
     const ref = feishuRef(found)
     // Redact decision IDs, other tickets, and unreachable neighbour triggers when a worker session reads a trigger.
     const ticket = ticketId ? host.store.tickets.get(ticketId) : undefined
@@ -240,6 +260,12 @@ const ROUTES: readonly Route[] = [
     if (ticketId && ticketId !== id) throw new Error('Ticket does not belong to this worker')
     const ticket = host.store.tickets.get(id)
     if (!ticket) throw new UserError('unknownTicket')
+    if (section === 'attachment' && part) {
+      const image = reportImages(ticket).find(ref => ref.id === part)
+      if (!image) throw new UserError('unknownAttachment')
+      return { attachment_id: image.id, media_type: image.mediaType, name: image.name, bytes: image.bytes,
+        image: { id: image.id, mediaType: image.mediaType, name: image.name } }
+    }
     if (section === undefined) {
       const running = runningAssignment(ticket) && workerSessionId(ticket.id)
       const retry = 'sessions' in host ? (host as MainResourceHost).sessions.modelRetry(running) : {}

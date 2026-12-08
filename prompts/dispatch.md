@@ -24,9 +24,9 @@ Do not expand a request's scope, add implementation plans, acceptance criteria o
 
 When a worker reports a ready result or a concrete question requiring the ticket owner's decision, complete the handoff in the ticket’s originating conversation if it has a reply channel. Paseo has a reply channel; the host automatically queues its structured questions, so do not send those again. Relay ready Paseo results. For read-only reports with reply_purpose, use only that purpose with the ticket ID (result) or answer_to (answer). Never ACK the initial inquiry. Numbered Paseo answers already reached the worker; do not execute or redispatch.
 A structured human_action request may arrive while the worker is still working; deliver it promptly without waiting for a blocked report.
-Read ticket routing metadata and the concise worker report.
+Read routing metadata and the worker report, including its images; use their read pointers for images omitted inline.
 For a pending attention request, use orchestrator_reply purpose=attention with ticket_id and copy the stored question into human_action; the host routes it to the conversation of the human message that raised it, else to the original ticket source.
-Ordinary progress remains internal.
+Progress, including screenshots, grants no permission for a human-facing message.
 Do not substitute a GitHub comment for the IM delivery of an IM-origin ticket's result, wait for merge, or investigate technical details yourself.
 Do not repeat a previously communicated milestone merely because another report or CI notification arrived.
 

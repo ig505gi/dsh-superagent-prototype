@@ -2,7 +2,7 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type ThreadFact,
+import { frontdeskAnswerId, key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Thread, type ThreadFact,
   type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
@@ -13,8 +13,8 @@ import { assertToolAuthority, outsideToolAuthority } from '../runtime/authority.
 
 /** A Trigger's position on its thread timeline, ordered by timestamp and then `id` as tie-breaker. */
 export interface TimelinePlace { at: string; id: string }
-/** Why a message was dropped: its conversation can never receive it (`channelGone`), or its Source no longer listens to it (`channelIgnored`). */
-export type DropReason = 'channelGone' | 'channelIgnored'
+/** Why a message was permanently dropped. */
+export type DropReason = 'channelGone' | 'channelIgnored' | 'attachmentUnsupported'
 /** Outbound message receipt tracked in the outbox from the moment it is queued (`pending`, `sent`, or `dropped`); delivery attempt counts live on its `reply` effect. */
 export interface Receipt extends OutboundMessage { status: ReplyStatus; dropped?: { at: string; reason: DropReason } }
 /** A dropped outbound message receipt, with the timestamp and reason it was dropped. */
@@ -84,9 +84,12 @@ export class Store implements Repositories {
             CREATE INDEX IF NOT EXISTS trigger_at ON trigger(at);
             CREATE INDEX IF NOT EXISTS trigger_channel_sender_at ON trigger(value ->> '$.channel.thread', value ->> '$.actor.id', at)
               WHERE value ->> '$.channel.thread' IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS trigger_channel_at ON trigger(value ->> '$.channel.thread', at)
+              WHERE value ->> '$.channel.thread' IS NOT NULL;
             CREATE INDEX IF NOT EXISTS trigger_thread_at ON trigger_thread(thread, at);
             CREATE INDEX IF NOT EXISTS decision_thread ON decision(thread);
             CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);
+            CREATE INDEX IF NOT EXISTS outbox_answer_to ON outbox(value ->> '$.answerTo');
           `)
           this.addColumns()
           if (version === 10) migrateTo11(this)
@@ -259,6 +262,15 @@ export class Store implements Repositories {
   /** Outbox message receipts for channel delivery; only `Outbox` writes to `receipts`. */
   readonly receipts = {
     get: (id: string): Receipt | undefined => this.values<Receipt>('SELECT value FROM outbox WHERE id = ?', id)[0],
+    /** Find the last confirmed direct answer, including legacy text receipts and image variants. */
+    directAnswer: (trigger: Pick<Trigger, 'id' | 'source'>): Receipt | undefined => this.values<Receipt>(`SELECT value FROM outbox
+      WHERE (id = ? OR value ->> '$.answerTo' = ?) AND value ->> '$.ticketId' IS NULL
+        AND value ->> '$.status' = 'sent' ORDER BY rowid DESC LIMIT 1`, frontdeskAnswerId(trigger), trigger.id)[0],
+    /** A supplement may repeat an already-authorized answer's text with a different image set. */
+    answered: (ticketId: string, triggerId: string, text: string): boolean => !!this.db.prepare(`SELECT 1 FROM outbox
+      WHERE (id = ? OR value ->> '$.answerTo' = ?) AND value ->> '$.ticketId' = ?
+        AND value ->> '$.kind' = 'reply' AND value ->> '$.text' = ? LIMIT 1`)
+      .get(key('reply', triggerId, text), triggerId, ticketId, text),
     /** Pending message receipts, oldest first. */
     waiting: (): Receipt[] => this.values("SELECT value FROM outbox WHERE value ->> '$.status' = 'pending' ORDER BY rowid"),
     /** True if an earlier message for the same ticket and conversation is still pending with fewer than `failures` consecutive failed `reply` effect attempts. */
@@ -279,11 +291,12 @@ export class Store implements Repositories {
      */
     settle: (message: OutboundMessage, outcome: 'sent' | DropReason): void => {
       const settled = outcome === 'sent' ? { status: 'sent' } : { status: 'dropped', dropped: { at: new Date().toISOString(), reason: outcome } }
-      const { id, channel, text, kind, ticketId } = message
+      const { id, channel, text, kind, ticketId, attachments, answerTo } = message
       const updated = this.db.prepare("UPDATE outbox SET value = json_patch(value, ?) WHERE id = ? AND value ->> '$.status' = 'pending'")
         .run(JSON.stringify(settled), id)
       if (!Number(updated.changes)) this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)')
-        .run(id, JSON.stringify({ id, channel, text, kind, ...ticketId ? { ticketId } : {}, ...settled }))
+        .run(id, JSON.stringify({ id, channel, text, kind, ...ticketId ? { ticketId } : {},
+          ...attachments !== undefined ? { attachments } : {}, ...answerTo ? { answerTo } : {}, ...settled }))
     },
     /**
      * Withdraws a pending message that has not yet been sent.

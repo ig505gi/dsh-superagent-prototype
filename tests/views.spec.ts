@@ -50,6 +50,16 @@ it('names the Thread of each dropped message: the one of the Trigger its Channel
     .toEqual({ a: 'feishu:oc_1:om_root', b: 'github:42', c: undefined })
 })
 
+it('shows a permanent attachment failure as a dropped reply without exposing stored image details', () => {
+  const message = { id: 'image-reply', channel: feishuChannel('oc_1', 'om_reply'), kind: 'reply' as const, text: 'Evidence',
+    attachments: [{ id: 'abcdef', mediaType: 'image/png' as const, bytes: 123, name: 'evidence.png' }] }
+  store.receipts.add(message)
+  store.receipts.settle(message, 'attachmentUnsupported')
+  const [shown] = droppedReplies({ store, links })
+  expect(shown).toMatchObject({ id: message.id, dropped: { at: expect.any(String), reason: 'attachmentUnsupported' }, preview: 'Evidence' })
+  expect(shown).not.toHaveProperty('attachments')
+})
+
 function views() {
   store.saveSettings(SettingsSchema.parse({ policy: { sources: { feishu: { allowed: [{ id: 'ou_alice', name: 'Alice' }] },
     github: { allowed: [{ id: 'alice' }] } },

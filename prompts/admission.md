@@ -62,6 +62,7 @@ Do not locate implementation files or enumerate repository directories merely to
 Use bounded repository reads only when necessary to resolve a concrete scope uncertainty.
 A window message lists its images by image_id; read them with orchestrator_eval_read when screenshots hold the wording or visual facts the decision needs, and before concluding that no concrete target or change is identified.
 The read returns the image to this Session.
+For stored images with a read resource, use orchestrator_read when the inline image is unavailable.
 Read the root, the parent and later thread pages through orchestrator_eval_read with the ids and cursors it returned, never invented ones.
 Do not claim an image is unreadable without trying this read; report a specific tool or model-capability failure separately from whether an enabled rule matches.
 Use decision=unavailable for missing evidence caused by a tool, permission or model-capability failure; this records a failed assessment, not a rule mismatch.

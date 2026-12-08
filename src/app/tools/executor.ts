@@ -5,9 +5,11 @@ import { IM_WORDS } from '../../infra/text.ts'
 import { claimPull, readPull } from '../../sources/github-pull.ts'
 import { claimMr, readMr } from '../../sources/gitlab-mr.ts'
 import type { SourceContext } from '../../sources/host.ts'
+import type { SourceAttachments } from '../../sources/kind.ts'
 import { readResource, type ResourceHost } from '../resources.ts'
 import type { Store } from '../store.ts'
 import { reportRelay, threadFollowedNotice } from '../notices.ts'
+import { retireReportScreenshots, saveReportScreenshots } from '../report-attachments.ts'
 import type { Sessions } from '../sessions.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 
@@ -16,6 +18,7 @@ export interface ExecutorToolsHost {
   readonly store: Pick<Store, 'tickets' | 'replyStatus' | 'atomic'>
   readonly sessions: Pick<Sessions, 'relay' | 'notify'>
   readonly resources: ResourceHost
+  readonly attachments?: SourceAttachments
   /** GitHub Source context whose pull-request rules govern claiming a reported PR. */
   readonly github: SourceContext
   /** GitLab Source context, when the deployment uses a GitLab project. */
@@ -23,7 +26,7 @@ export interface ExecutorToolsHost {
   sendReplies(): Promise<void>
 }
 
-export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
+export function executorTools(host: ExecutorToolsHost, ticket: Ticket, cwd: string): Tool[] {
   const ticketId = ticket.id
   return [
     readTool('Read one page of a resource of this ticket that the resource parameter lists. Follow next_offset, and next_resource where a page names one.',
@@ -84,6 +87,7 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         question_for_trigger_id: z.string().optional().describe('With human_action: the human message that raised the question, which is asked where that person wrote.'),
         pr_number: z.number().int().positive().nullish().describe(`The ticket's PR: its source PR, or one by ${host.github.deployment.forge.login} from a branch named after this ticket (DSH_SUPERAGENT_NAME).`),
         reply_to_trigger_id: z.string().optional().describe('The explicit human question this report answers; never for ordinary progress.'),
+        screenshots: z.array(z.string().min(1)).max(6).optional().describe('Images inside this ticket workspace, by relative path. Up to 6 images, 10 MB each and 20 MB total.'),
       }).strict(),
       execute: async (args, signal) => {
         const current = host.store.tickets.get(ticketId)
@@ -94,19 +98,26 @@ export function executorTools(host: ExecutorToolsHost, ticket: Ticket): Tool[] {
         if (gitlab && !source) throw new Error('GitLab Source context is unavailable')
         const mr = args.pr_number != null && gitlab ? await readMr(source!, args.pr_number, signal) : undefined
         const pull = args.pr_number != null && !gitlab ? await readPull(host.github, args.pr_number, signal) : undefined
-        // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
-        return host.store.atomic(() => {
-          const refused = mr ? claimMr(source!, ticketId, mr) : pull ? claimPull(host.github, ticketId, pull) : undefined
-          if (refused) throw new Error(refused)
-          const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
-            ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
-            ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}) }
-          const updated = host.engine.report(ticketId, report)
-          const relay = reportRelay(updated, report)
-          if (relay) host.sessions.relay(relay.id, relay.text)
-          const notification = relay ? 'orchestrator' : 'internal_only'
-          return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) }
-        })
+        const attachments = args.screenshots?.length ? await saveReportScreenshots(host.attachments, cwd, args.screenshots, signal) : []
+        try {
+          signal.throwIfAborted()
+          // Claim the PR, record the report, and queue the relay atomically so a rejected PR claim or invalid report leaves no partial state, and a recorded report always reaches the main Session.
+          return host.store.atomic(() => {
+            const refused = mr ? claimMr(source!, ticketId, mr) : pull ? claimPull(host.github, ticketId, pull) : undefined
+            if (refused) throw new Error(refused)
+            const report = { state: args.state, summary: args.summary, ...(args.human_action !== undefined ? { question: args.human_action } : {}),
+              ...(args.question_for_trigger_id ? { askedBy: args.question_for_trigger_id } : {}),
+              ...(args.reply_to_trigger_id ? { answers: args.reply_to_trigger_id } : {}), ...(attachments.length ? { attachments } : {}) }
+            const updated = host.engine.report(ticketId, report)
+            const relay = reportRelay(updated, report)
+            if (relay) host.sessions.relay(relay.id, relay.text, relay.images)
+            const notification = relay ? 'orchestrator' : 'internal_only'
+            return { reported: true, notification, ...(updated.attention ? { attention: updated.attention } : {}) }
+          })
+        } catch (error) {
+          await retireReportScreenshots(host.attachments, attachments)
+          throw error
+        }
       },
     }),
   ]
