@@ -12,11 +12,14 @@ import { triggerMessage } from '../src/executor/paseo.ts'
 
 const agentId = 'd070f3ad-19fa-4af3-a3f0-479ef668bc66', sessionId = '01a1afa8-27f4-7840-b65d-a427d651c4eb'
 const at = '2026-11-06T07:00:00.000Z'
-const record = (role: 'user' | 'assistant', id: string, text: string, fields: Record<string, unknown> = {}) => JSON.stringify({
-  type: 'response_item', timestamp: at, payload: { type: 'message', role, id,
-    ...(role === 'user' ? { internal_chat_message_metadata_passthrough: { content_item_kinds: ['user.text'] } } : { phase: 'final_answer' }),
-    content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }], ...fields },
-})
+const record = (role: 'user' | 'assistant', id: string, text: string | string[], fields: Record<string, unknown> = {}) => {
+  const parts = Array.isArray(text) ? text : [text]
+  return JSON.stringify({
+    type: 'response_item', timestamp: at, payload: { type: 'message', role, id,
+      ...(role === 'user' ? { internal_chat_message_metadata_passthrough: { content_item_kinds: parts.map(() => 'user.text') } } : { phase: 'final_answer' }),
+      content: parts.map(text => ({ type: role === 'user' ? 'input_text' : 'output_text', text })), ...fields },
+  })
+}
 
 function ticketHarness() {
   const repo = new MemoryRepositories(), candidates: Candidate[] = [], outgoing = new Map<string, OutboundMessage>()
@@ -240,6 +243,18 @@ describe('Paseo Codex intake', () => {
     expect(conversationMessage(record('user', '5', 'bad', { content: [null] }))).toBeUndefined()
   })
 
+  it('rejects empty, mixed or malformed human content kinds and non-human roles', () => {
+    const parts = ['request', 'additional text']
+    for (const kinds of [[], ['user.text', 'agents_md.instructions'], ['agents_md.instructions', 'user.text'], ['user.text', null], 'user.text', undefined]) {
+      expect(conversationMessage(record('user', 'invalid-kinds', parts, {
+        internal_chat_message_metadata_passthrough: { content_item_kinds: kinds },
+      }))).toBeUndefined()
+    }
+    expect(conversationMessage(record('user', 'developer', parts, { role: 'developer' }))).toBeUndefined()
+    expect(conversationMessage(record('user', 'system', parts, { role: 'system' }))).toBeUndefined()
+    expect(conversationMessage(record('assistant', 'commentary', parts, { phase: 'commentary' }))).toBeUndefined()
+  })
+
   it('starts at the end, retains bounded conversation, and consumes a new complete human message only once', async () => {
     const f = await fixture(), resolved = await resolveSession(agentId, f.paseo, f.codex)
     await pollSession(f.ctx, agentId, resolved)
@@ -259,14 +274,33 @@ describe('Paseo Codex intake', () => {
       .toMatchObject({ messages: [], status: 'not_available' })
   })
 
+  it('consumes multi-part human input once and preserves the attachment text in the trigger and next context', async () => {
+    const f = await fixture(), resolved = await resolveSession(agentId, f.paseo, f.codex)
+    await pollSession(f.ctx, agentId, resolved)
+    const parts = ['看下这个图的bug。是否能理解这个问题', 'Attached file: reproduction.mp4\nPath: /tmp/paseo-fixture/reproduction.mp4\nMIME type: video/mp4']
+    const text = parts.join('\n')
+    await appendFile(f.file, `${record('user', 'with-attachment', parts)}\n`)
+    await pollSession(f.ctx, agentId, resolved)
+    await pollSession(f.ctx, agentId, resolved)
+    expect(f.received).toHaveLength(1)
+    expect(f.received[0]).toMatchObject({ id: key('paseo', agentId, 'with-attachment'), human: true, text,
+      meta: { agentId, messageId: 'with-attachment', frontdeskCwd: f.checkout } })
+
+    await appendFile(f.file, `${record('user', 'follow-up', '继续')}\n`)
+    await pollSession(f.ctx, agentId, resolved)
+    expect(f.received).toHaveLength(2)
+    expect(f.received[1]!.meta.context).toContainEqual({ id: 'with-attachment', from: 'operator', at, text })
+  })
+
   it('retains the displayed backend answer for the next human message without reingesting notices or agent messages', async () => {
     const f = await fixture(), resolved = await resolveSession(agentId, f.paseo, f.codex)
     await pollSession(f.ctx, agentId, resolved)
     const answer = '当前分支是 develop，是否需要切换到 main？'
     const notice = paseoNotification({ id: 'direct-answer', channel: paseoChannel(agentId), kind: 'reply', text: answer })
     const internal = '<paseo-system version="1" kind="agent-message" source-agent-id="other-agent">\nInternal context only\n</paseo-system>'
-    await appendFile(f.file, [record('user', 'notice', notice), record('assistant', 'displayed', answer),
-      record('user', 'agent-message', internal), record('user', 'confirm', '切回 main')].join('\n') + '\n')
+    await appendFile(f.file, [record('user', 'notice', notice), record('user', 'multi-notice', [notice, 'additional notice text']),
+      record('assistant', 'displayed', answer), record('user', 'agent-message', internal),
+      record('user', 'multi-agent-message', [internal, 'additional internal text']), record('user', 'confirm', '切回 main')].join('\n') + '\n')
     await pollSession(f.ctx, agentId, resolved)
     await pollSession(f.ctx, agentId, resolved)
     expect(f.received.map(trigger => trigger.text)).toEqual(['切回 main'])

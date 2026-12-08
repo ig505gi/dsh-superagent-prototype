@@ -32,7 +32,8 @@ export function conversationMessage(line: string): ChatMessage | undefined {
   const item = record.payload
   if (record.type !== 'response_item' || item?.type !== 'message' || typeof item.id !== 'string' || !item.id
     || typeof record.timestamp !== 'string' || !Number.isFinite(Date.parse(record.timestamp)) || !Array.isArray(item.content)) return
-  const user = item.role === 'user' && JSON.stringify(item.internal_chat_message_metadata_passthrough?.content_item_kinds) === '["user.text"]'
+  const kinds = item.internal_chat_message_metadata_passthrough?.content_item_kinds
+  const user = item.role === 'user' && Array.isArray(kinds) && kinds.length > 0 && kinds.every(kind => kind === 'user.text')
   const assistant = item.role === 'assistant' && item.phase === 'final_answer'
   if (!user && !assistant) return
   const text = item.content.filter(part => part && typeof part === 'object' && part.type === (user ? 'input_text' : 'output_text') && typeof part.text === 'string')
