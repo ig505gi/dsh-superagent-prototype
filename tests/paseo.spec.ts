@@ -26,11 +26,15 @@ function ticketHarness() {
   const sources = new SourceRegistry(() => settings); sources.register(paseoKind)
   const executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
   const notify = (item: OutboundMessage) => { if (!outgoing.has(item.id)) outgoing.set(item.id, item) }
+  const receipt: SourceContext['receipt'] = id => {
+    const message = outgoing.get(id)
+    return message?.channel.source === 'paseo' ? { ...message, status: 'pending' } : undefined
+  }
   const engine = new Engine({ repo, scope: sources, policy: () => settingsPolicy(settings, sources), executor,
     assessor: { request: candidate => { candidates.push(candidate) } },
     outbox: { send: notify, status: id => outgoing.has(id) ? 'pending' : undefined, withdraw: id => { outgoing.delete(id) } } })
   const ctx = { config: () => sources.instance('paseo')?.enabled ? sources.instance('paseo')?.config : undefined,
-    receive: (trigger: Trigger) => engine.receive(trigger), notify,
+    receive: (trigger: Trigger) => engine.receive(trigger), notify, receipt,
     tickets: { open: repo.tickets.open, get: repo.tickets.get, bindChannel: (id: string, channel: Parameters<Engine['bindChannel']>[1]) => { engine.bindChannel(id, channel) } },
     triggers: { get: repo.triggers.get }, threads: { get: repo.threads.get } } as unknown as SourceContext
   const human = (id: string, text: string) => ({ id, from: 'operator', at, text })
@@ -75,6 +79,53 @@ describe('Paseo ticket questions and answers', () => {
     expect(h.repo.tickets.get(ticket.id)!.inputs.filter(item => item.kind === 'trigger' && item.triggerId === saved.id)).toHaveLength(1)
     h.engine.report(ticket.id, { state: 'progress', summary: 'Continuing with A', question: null })
     expect(h.repo.tickets.get(ticket.id)!.attention).toBeUndefined()
+  })
+
+  it('does not refuse or redeliver a numbered answer replay after its question closes', async () => {
+    const h = ticketHarness(), ticket = await h.accept()
+    notifyPaseoQuestions(h.ctx)
+    const answer = h.human('replay', `回复工单 ${ticket.id.slice(0, 8)}：选择 A`)
+    const id = key('paseo', agentId, answer.id)
+    await receivePaseo(h.ctx, agentId, answer, [])
+    expect(h.repo.triggers.disposition(id)?.fanout).toEqual([ticket.id])
+    h.engine.report(ticket.id, { state: 'progress', summary: 'Continuing with A', question: null })
+    expect(h.repo.tickets.get(ticket.id)!.attention).toBeUndefined()
+    const before = h.outgoing.size
+    h.executor.deliver.mockClear()
+
+    await receivePaseo(h.ctx, agentId, answer, [])
+
+    expect(h.repo.triggers.get(id)?.text).toBe(answer.text)
+    expect(h.repo.tickets.get(ticket.id)!.inputs.filter(item => item.kind === 'trigger' && item.triggerId === id)).toHaveLength(1)
+    expect(h.executor.deliver).not.toHaveBeenCalled()
+    expect(h.outgoing.has(key('paseo-answer-refused', id))).toBe(false)
+    expect(h.outgoing.size).toBe(before)
+  })
+
+  it('does not apply an already refused numbered answer replay to a later question', async () => {
+    const h = ticketHarness(), ticket = await h.accept()
+    h.engine.report(ticket.id, { state: 'progress', summary: 'No pending question', question: null })
+    const answer = h.human('refused-replay', `回复工单 ${ticket.id.slice(0, 8)}：选择 A`)
+    const id = key('paseo', agentId, answer.id)
+    await receivePaseo(h.ctx, agentId, answer, [])
+    const refusal = h.ctx.receipt(key('paseo-answer-refused', id))
+    expect(refusal?.text).toContain('答案未转交')
+    expect(h.repo.triggers.get(id)).toBeUndefined()
+    h.engine.report(ticket.id, { state: 'blocked', summary: 'Need a later decision', question: 'Choose C or D' })
+
+    await receivePaseo(h.ctx, agentId, answer, [])
+
+    expect(h.repo.triggers.get(id)).toBeUndefined()
+    expect(h.ctx.receipt(key('paseo-answer-refused', id))).toEqual(refusal)
+    expect(h.executor.deliver).not.toHaveBeenCalled()
+    expect(h.repo.tickets.get(ticket.id)!.attention?.question).toBe('Choose C or D')
+
+    const fresh = h.human('fresh', `回复工单 ${ticket.id.slice(0, 8)}：选择 C`)
+    await receivePaseo(h.ctx, agentId, fresh, [])
+    const saved = h.repo.triggers.get(key('paseo', agentId, fresh.id))!
+    expect(saved.text).toBe(fresh.text)
+    expect(saved.meta.answerToQuestion).toBe('Choose C or D')
+    expect(h.repo.triggers.disposition(saved.id)?.fanout).toEqual([ticket.id])
   })
 
   it('recovers a pre-upgrade ticket channel and question without restarting its assignment or changing its mandate', async () => {

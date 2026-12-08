@@ -20,6 +20,8 @@ It asks one short question at a time, shows the full plan once, and then install
 
 ## Documentation
 
+To use a DingTalk group as the human frontdesk, follow the [group bot setup and cutover guide](SETUP.md#钉钉群前台). Mention the bot for each request. Answer a ticket question in the same group with `@机器人 回复工单 <工单号>：<你的答案>`.
+
 ### Answering a Paseo ticket
 
 Questions and usable results return to the Paseo conversation that started the ticket. Answer a question in that same conversation with `回复工单 <first 8 characters of the ticket ID>：<your answer>`. The answer continues that ticket; ordinary conversation still follows the existing admission policy. Wrong, ambiguous or closed ticket references are refused rather than creating another ticket. Outstanding questions in this installation remain in its durable outbox. A new standalone state does not import the former application history.

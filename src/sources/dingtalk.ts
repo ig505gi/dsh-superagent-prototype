@@ -5,51 +5,18 @@ import { readFile } from 'node:fs/promises'
 import { isAbsolute } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { z } from 'zod'
-import { key, type OutboundMessage, type ThreadRef, type Trigger } from '../core/index.ts'
+import type { OutboundMessage } from '../core/index.ts'
+import { frontdeskThreadContext } from './admission-context.ts'
+import { receiveDingtalk } from './dingtalk-trigger.ts'
 import { health, sourceContext, type SourceContext } from './host.ts'
 import type { SourceKind } from './kind.ts'
+
+export { dingtalkTrigger, pendingThread, receiveDingtalk } from './dingtalk-trigger.ts'
 
 const SOURCE = 'dingtalk'
 const ConfigSchema = z.object({ groups: z.array(z.object({ id: z.string().trim().min(1), name: z.string().trim().max(100).optional() }).strict())
   .refine(groups => new Set(groups.map(group => group.id)).size === groups.length, 'Duplicate group IDs').default([]) }).strict()
 export type DingtalkConfig = z.infer<typeof ConfigSchema>
-const MessageSchema = z.looseObject({ msgId: z.string().min(1), conversationId: z.string().min(1), conversationType: z.literal('2'),
-  senderStaffId: z.string().min(1), senderNick: z.string().optional(), robotCode: z.string().min(1), createAt: z.number().finite(),
-  msgtype: z.literal('text'), text: z.looseObject({ content: z.string().trim().min(1) }), isInAtList: z.boolean().optional(),
-  chatbotUserId: z.string().optional(), atUsers: z.array(z.looseObject({ dingtalkId: z.string() })).optional() })
-type Message = z.infer<typeof MessageSchema>
-
-/** A new group message starts a distinct thread unless it names a pending question in that group. */
-export function dingtalkTrigger(message: Message, thread?: ThreadRef): Trigger {
-  const id = key(SOURCE, message.conversationId, message.msgId)
-  const ref = thread ?? { source: SOURCE, id: `${message.conversationId}:${message.msgId}` }
-  return { id, source: SOURCE, threads: [ref], actor: { source: SOURCE, id: message.senderStaffId }, human: true, addressed: 'mention',
-    at: new Date(message.createAt).toISOString(), text: message.text.content,
-    channel: { source: SOURCE, thread: `${SOURCE}:${message.conversationId}`, address: { conversationId: message.conversationId, robotCode: message.robotCode } },
-    meta: { chatId: message.conversationId, messageId: message.msgId, ...(message.senderNick ? { senderName: message.senderNick } : {}) } }
-}
-
-export function pendingThread(ctx: SourceContext, message: Message): ThreadRef | undefined {
-  const pending = ctx.tickets.open().filter(ticket => ticket.attention && ticket.mandate.actor.source === SOURCE
-    && ticket.channels.some(channel => channel.source === SOURCE && channel.address.conversationId === message.conversationId))
-  const reference = /(?:工单|ticket)\s*[:：#]?\s*([a-f0-9]{8,32})\b/i.exec(message.text.content)?.[1]?.toLowerCase()
-  const matched = reference ? pending.filter(ticket => ticket.id.toLowerCase().startsWith(reference)) : []
-  if (matched.length !== 1) return undefined
-  const origin = ctx.triggers.get(matched[0]!.origin.triggerId)
-  return origin?.threads.find(thread => thread.source === SOURCE)
-}
-
-export async function receiveDingtalk(ctx: SourceContext, input: unknown): Promise<void> {
-  const parsed = MessageSchema.safeParse(input)
-  if (!parsed.success) return
-  const mentioned = parsed.data.isInAtList === true || (!!parsed.data.chatbotUserId
-    && parsed.data.atUsers?.some(user => user.dingtalkId === parsed.data.chatbotUserId))
-  if (!mentioned) return
-  const config = ctx.config<DingtalkConfig>(SOURCE)
-  if (!config?.groups.some(group => group.id === parsed.data.conversationId)) return
-  const trigger = dingtalkTrigger(parsed.data, pendingThread(ctx, parsed.data))
-  await ctx.receive(trigger)
-}
 
 async function readCredential(name: 'DINGTALK_CLIENT_ID' | 'DINGTALK_CLIENT_SECRET'): Promise<string | undefined> {
   const fileName = `${name}_FILE`
@@ -82,7 +49,7 @@ export async function sendDingtalk(_host: Pick<SourceContext, 'commands'>, messa
   }
   const token = z.looseObject({ accessToken: z.string().min(1) }).parse(await request('https://api.dingtalk.com/v1.0/oauth2/accessToken',
     { appKey: account.clientId, appSecret: account.clientSecret })).accessToken
-  const text = message.ticketId ? `${message.text}\n\n回复问题请 @ 机器人并带上：工单 ${message.ticketId.slice(0, 8)}` : message.text
+  const text = message.ticketId ? `${message.text}\n\n工单号：${message.ticketId}\n如需回答，请 @ 机器人发送：回复工单 ${message.ticketId.slice(0, 8)}：<你的答案>` : message.text
   z.looseObject({ processQueryKey: z.string().min(1) }).parse(await request('https://api.dingtalk.com/v1.0/robot/groupMessages/send',
     { robotCode, openConversationId: conversationId, msgKey: 'sampleMarkdown', msgParam: JSON.stringify({ title: '任务通知', text }) }, token))
   return 'sent'
@@ -101,6 +68,7 @@ export const dingtalkKind: SourceKind<DingtalkConfig> = {
     ? { listened: true, observed: false, row: String(meta.chatId) } : { listened: false, reason: 'chat_not_allowed' },
   channel: { allowed: (address, config) => config.groups.some(group => group.id === address.conversationId), send: sendDingtalk,
     link: () => ({ url: '', label: { zh: '钉钉群', en: 'DingTalk group' } }) },
+  threadContext: frontdeskThreadContext,
   policy: {
     schema: z.object({ allowed: z.array(z.object({ id: z.string().trim().min(1), name: z.string().trim().max(100).optional() }).strict()).default([]) }).strict(),
     fields: [{ key: 'allowed', type: 'rows', label: { zh: '能发起工作的钉钉用户', en: 'DingTalk users who may originate work' }, columns: [
@@ -134,8 +102,9 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
         current.config.subscriptions = []
         current.registerCallbackListener(TOPIC_ROBOT, (event: DWClientDownStream) => {
           processing = processing.then(async () => {
+            if (signal.aborted || current !== client) return
             let input: unknown
-            try { input = JSON.parse(event.data) } catch { return }
+            try { input = JSON.parse(event.data) } catch { /* Discard malformed callbacks and acknowledge them. */ }
             await receiveDingtalk(ctx, input)
             if (current.connected) {
               current.socketCallBackResponse(event.headers.messageId, null)

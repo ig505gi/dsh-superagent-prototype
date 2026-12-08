@@ -1,5 +1,5 @@
 /** Source message link resolution and candidate card assembly for the main Session. */
-import type { Candidate, Ticket, Trigger } from '../core/index.ts'
+import { isFrontdeskSource, type Candidate, type Ticket, type Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import { readFeishuLink } from '../sources/feishu-read.ts'
 import { feishuRef, feishuSettings } from '../sources/feishu.ts'
@@ -63,8 +63,8 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
     .map(item => ({ trigger_id: trigger.id, ticket_id: item.ticketId, reason: item.reason })))
   // Format the primary trigger like a worker input (including the message it replies to) and summarize earlier batch triggers as cards.
   const others = candidate.triggers.filter(trigger => trigger.id !== primary.id)
-  const frontdesk = primary.source === 'paseo' && primary.human && !!primary.channel
-  const frontdeskCwd = frontdesk && typeof primary.meta.frontdeskCwd === 'string' ? primary.meta.frontdeskCwd : undefined
+  const frontdesk = isFrontdeskSource(primary.source) && primary.human && !!primary.channel
+  const frontdeskCwd = frontdesk && primary.source === 'paseo' && typeof primary.meta.frontdeskCwd === 'string' ? primary.meta.frontdeskCwd : undefined
   const nextAction = candidate.strength === 'explicit' ? 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.'
     : 'Ignore it with orchestrator_route if the card shows it touches no enabled rule; else assess it with orchestrator_eval, orchestrator_eval_read, then orchestrator_eval_decide.'
   return { ...triggerMessage(primary, await sourceLink(host, primary), undefined, repliedTo(host, primary)), eval_id: evalId, policy_version: policyVersion,
@@ -73,5 +73,5 @@ export async function candidateCard(host: LinkHost, candidate: Candidate) {
     ...handedBack.length ? { handed_back: handedBack } : {}, ...relatedTickets(candidate.tickets),
     ...(delivered.length ? { delivered_to: delivered } : {}), ...(referenced.length ? { referenced_tickets: referenced.map(ticketCard) } : {}),
     ...(frontdeskCwd ? { frontdesk_cwd: frontdeskCwd } : {}),
-    next_action: nextAction + (frontdesk ? ' For a direct Paseo frontdesk request needing no ticket, after the decision return its useful answer or question via orchestrator_reply purpose=answer with the original trigger_id.' : '') }
+    next_action: nextAction + (frontdesk ? ' For a frontdesk request needing no ticket, after deciding send the answer or question via orchestrator_reply purpose=answer with the original trigger_id.' : '') }
 }

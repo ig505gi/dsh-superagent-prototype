@@ -82,6 +82,8 @@ export class Store implements Repositories {
               generation INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', due INTEGER NOT NULL,
               since TEXT NOT NULL, PRIMARY KEY (kind, key));
             CREATE INDEX IF NOT EXISTS trigger_at ON trigger(at);
+            CREATE INDEX IF NOT EXISTS trigger_channel_sender_at ON trigger(value ->> '$.channel.thread', value ->> '$.actor.id', at)
+              WHERE value ->> '$.channel.thread' IS NOT NULL;
             CREATE INDEX IF NOT EXISTS trigger_thread_at ON trigger_thread(thread, at);
             CREATE INDEX IF NOT EXISTS decision_thread ON decision(thread);
             CREATE INDEX IF NOT EXISTS effect_due ON effect(kind, due, seq);

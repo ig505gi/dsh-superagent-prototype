@@ -6,6 +6,7 @@ import { reportRelay, resultRelay } from '../src/app/notices.ts'
 import { WorkerSlots, inputMessage, mandateInstructions, ticketExecution, transient, triggerMessage } from '../src/executor/paseo.ts'
 import { READ_ONLY_INVESTIGATION_RULE, settingsPolicy, SettingsSchema } from '../src/policy.ts'
 import { paseoKind, paseoTrigger } from '../src/sources/paseo.ts'
+import { dingtalkKind, receiveDingtalk } from '../src/sources/dingtalk.ts'
 import { join } from 'node:path'
 import { stat } from 'node:fs/promises'
 import { Store } from '../src/app/store.ts'
@@ -218,6 +219,41 @@ it('returns direct frontdesk answers after an ignore decision, once even if the 
     expect(engine.reply({ purpose: 'answer', triggerId: trigger.id, text: 'Another answer after restart' })).toMatchObject({ id, status: 'sent', reused: true })
     expect(unexpectedSend).not.toHaveBeenCalled()
   } finally { reopened.close() }
+})
+
+it('answers a group mention without a ticket and gives its follow-up only this member’s conversation in that group', async () => {
+  const send = vi.fn(async () => 'sent' as const), settings = h.runtime.store.settings()
+  h.runtime.sources.register({ ...dingtalkKind, channel: { ...dingtalkKind.channel!, send } })
+  h.runtime.store.saveSettings({ ...settings,
+    sources: { ...settings.sources, dingtalk: { enabled: true, config: { groups: [{ id: 'group-a' }, { id: 'group-b' }] } } },
+    policy: { ...settings.policy, sources: { ...settings.policy.sources, dingtalk: { allowed: [{ id: 'alice' }], admission: {} } } } })
+  const ctx = h.runtime.context(dingtalkKind)
+  let clock = Date.now()
+  const mention = async (msgId: string, content: string, conversationId = 'group-a', senderStaffId = 'alice') => {
+    await receiveDingtalk(ctx, { msgId, conversationType: '2', conversationId, senderStaffId, createAt: clock++, robotCode: 'bot',
+      isInAtList: true, msgtype: 'text', text: { content } })
+    await h.runtime.idle()
+    return key('dingtalk', conversationId, msgId)
+  }
+  const first = await mention('one', '什么是同比？')
+  const card = (id: string) => h.relays(h.runtime.masterId).find(item => item.kind === 'candidate' && item.trigger_id === id)
+  expect(card(first)).toMatchObject({ reply_available: true, strength: 'explicit', next_action: expect.stringContaining('orchestrator_reply purpose=answer') })
+  expect(card(first)).not.toHaveProperty('frontdesk_cwd')
+  await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'ignore', trigger_id: first, reason: 'Direct question' }] })
+  const text = '同比是与去年同期比较。'
+  const answer = (content: string) => h.runTool(h.runtime.masterId, 'orchestrator_reply', { purpose: 'answer', trigger_id: first, text: content })
+  expect(await answer(text)).toMatchObject({ status: 'sent' })
+  expect(await answer('同去年同期比。')).toMatchObject({ status: 'sent' })
+  expect(send).toHaveBeenCalledTimes(1)
+  expect(h.runtime.store.receipts.get(key('dingtalk-answer', first))).toMatchObject({
+    status: 'sent', text, channel: { address: { conversationId: 'group-a', robotCode: 'bot' } } })
+  const otherGroup = await mention('two', '另一个群的问题', 'group-b')
+  expect(card(otherGroup)).toMatchObject({ conversation: [] })
+  const otherMember = await mention('three', '另一个人的问题', 'group-a', 'bob')
+  expect(card(otherMember)).toBeUndefined()
+  const followup = await mention('four', '请举个例子。')
+  expect(card(followup)?.conversation).toEqual([{ id: 'one', from: 'alice', at: h.runtime.store.triggers.get(first)!.at, text: '什么是同比？', reply: text }])
+  expect(h.runtime.store.tickets.list()).toHaveLength(0)
 })
 
 it('launches a trusted read-only investigation in the state-owned directory without running the configured implementation prepare', async () => {

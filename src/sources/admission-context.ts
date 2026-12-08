@@ -1,6 +1,14 @@
 /** Bounded thread message window loaded for admission assessments. */
 import type { Commands } from '../infra/commands.ts'
-import type { ContextMessage, TriggerContext } from './kind.ts'
+import type { ContextMessage, ThreadContext, TriggerContext } from './kind.ts'
+
+/** Frontdesks attach a bounded conversation snapshot when receiving a message. */
+export const frontdeskThreadContext: ThreadContext<Record<string, unknown>> = {
+  messageId: trigger => String(trigger.meta.messageId ?? ''),
+  read: async (_commands, trigger, part) => part !== 'thread' ? { messages: [], body: {}, status: 'not_available' }
+    : { messages: [...Array.isArray(trigger.meta.context) ? trigger.meta.context as ContextMessage[] : [],
+      { id: String(trigger.meta.messageId), from: trigger.actor.id, at: trigger.at, text: trigger.text }], body: {} },
+}
 
 /** Selects the first five thread messages plus five messages on either side of `sourceId`, recording omitted gap counts. */
 export function threadWindow(messages: ContextMessage[], sourceId: string) {

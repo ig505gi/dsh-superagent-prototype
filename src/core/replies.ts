@@ -1,7 +1,7 @@
 /** The Engine's messages to Channels, each by the rule that allows it. */
-import { key } from './ids.ts'
+import { frontdeskAnswerId, key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { isReadOnlyInvestigation, latestAssignment, liveTicket, ticketOutcome } from './model.ts'
+import { isFrontdeskSource, isReadOnlyInvestigation, latestAssignment, liveTicket, ticketOutcome } from './model.ts'
 import type { ChannelRef, Ticket, Trigger } from './model.ts'
 import type { ReplyStatus } from './ports.ts'
 import { EnginePart } from './part.ts'
@@ -85,18 +85,18 @@ export class Replies extends EnginePart {
     // Attention replies must match the ticket's currently open question text.
     if (request.purpose === 'attention' && (!attention || attention.question !== request.question)) throw new UserError('notAttention')
     if (request.purpose === 'answer' && !trigger?.human) throw new UserError('notQuestion')
-    const directPaseoAnswer = request.purpose === 'answer' && trigger?.source === 'paseo' && !ticket
+    const directAnswer = request.purpose === 'answer' && trigger && isFrontdeskSource(trigger.source) && !ticket
     let id = investigationResult ? key('investigation-result', ticket!.id)
       : attention ? key('attention-reply', attention.id) : key('reply', trigger?.id ?? ticket?.id ?? '', request.text)
-    if (directPaseoAnswer) {
+    if (directAnswer) {
       // Keep one direct frontdesk answer per human message across retries, including rephrased model replies.
       // Preserve a matching receipt written by an older version as well.
-      const stable = key('paseo-answer', trigger!.id)
+      const stable = frontdeskAnswerId(trigger)
       if (this.options.outbox.status(stable) !== undefined || this.options.outbox.status(id) === undefined) id = stable
     }
     const existing = this.options.outbox.status(id)
     // These responses have one durable user-facing result, even when the router rephrases it.
-    if ((investigationResult || directPaseoAnswer) && existing) return { id, status: existing, reused: true }
+    if ((investigationResult || directAnswer) && existing) return { id, status: existing, reused: true }
     const ready = !ticket || !trigger || ticket.answers?.includes(trigger.id)
     if (request.purpose === 'answer' && !ready && !existing) throw new UserError('noAnswer')
     const asker = attention?.triggerId ? this.repo.triggers.get(attention.triggerId) : undefined

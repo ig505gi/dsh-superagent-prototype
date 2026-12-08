@@ -9,7 +9,7 @@ import type { Outbox } from './outbox.ts'
 import type { Store } from './store.ts'
 
 export interface SourceContextDeps {
-  readonly store: Pick<Store, 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read'>
+  readonly store: Pick<Store, 'atomic' | 'get' | 'set' | 'delete' | 'keys' | 'threads' | 'tickets' | 'triggers' | 'read' | 'receipts'>
   readonly outbox: Pick<Outbox, 'send'>
   readonly engine: Pick<EngineForSources, 'bindThread' | 'bindChannel' | 'threadClosed'>
   readonly commands: Commands
@@ -66,7 +66,15 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       bindThread: (id, thread, own) => { deps.engine.bindThread(id, thread, own) },
       threadClosed: (thread, outcome, at) => { deps.engine.threadClosed(thread, outcome, at) },
     },
-    triggers: { get: id => store.triggers.get(id), latest: thread => store.read.threadTriggers(thread, 1)[0] },
+    triggers: {
+      get: id => store.triggers.get(id), latest: thread => store.read.threadTriggers(thread, 1)[0],
+      recentBySender: (trigger, limit) => trigger.source === kind.kind && trigger.channel
+        ? store.read.recentBySender(kind.kind, trigger.channel.thread, trigger.actor.id, trigger.at, trigger.id, limit) : [],
+    },
+    receipt: id => {
+      const receipt = store.receipts.get(id)
+      return receipt?.channel.source === kind.kind ? receipt : undefined
+    },
     notify: message => { deps.outbox.send(message) },
     report: (entry, value) => {
       if (!kind.health.includes(entry)) throw new Error(`The ${kind.kind} Source has no health entry ${entry}`)

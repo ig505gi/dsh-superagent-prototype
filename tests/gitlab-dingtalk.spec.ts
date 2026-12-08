@@ -22,9 +22,9 @@ const mr = (overrides: Partial<GitlabMr> = {}): GitlabMr => ({ iid: 7, title: 'C
   web_url: 'https://gitlab.example.com/team/app/-/merge_requests/7', author: { username: 'agent' }, source_branch: 'agent/change',
   source_project_id: 3, target_project_id: 3, sha: 'head-1', head_pipeline: { id: 5, sha: 'head-1', status: 'running' }, ...overrides })
 
-function harness() {
+function harness(groups = ['cid-group']) {
   const repo = new MemoryRepositories(), outgoing: OutboundMessage[] = [], candidates: Candidate[] = []
-  const settings = SettingsSchema.parse({ sources: { dingtalk: { enabled: true, config: { groups: [{ id: 'cid-group' }] } },
+  const settings = SettingsSchema.parse({ sources: { dingtalk: { enabled: true, config: { groups: groups.map(id => ({ id })) } },
     gitlab: { enabled: true, config: { host: 'gitlab.example.com', project: 'team/app', cli: 'glab' } } },
     policy: { sources: { dingtalk: { allowed: [{ id: 'alice' }] } } } })
   const sources = new SourceRegistry(() => settings)
@@ -50,7 +50,9 @@ function harness() {
       threadClosed: (ref: { source: string; id: string }, outcome: 'merged' | 'closed', at: string) => { engine.threadClosed(ref, outcome, at) } },
     threads: { get: repo.threads.get, subscribed: () => repo.threads.list(), patch: patchThread,
       describe: (id: string, value: unknown) => patchThread(id, { description: value }) },
-    triggers: { get: repo.triggers.get, latest: () => undefined }, notify: () => {}, report: () => {} } as unknown as SourceContext
+    triggers: { get: repo.triggers.get, latest: () => undefined, recentBySender: () => [] },
+    receipt: (id: string) => outgoing.find(item => item.id === id), notify: (item: OutboundMessage) => outgoing.push(item),
+    report: () => {} } as unknown as SourceContext
   const accept = async () => {
     await receiveDingtalk(ctx, message('first'))
     engine.evaluateDue()
@@ -135,8 +137,74 @@ describe('DingTalk intake', () => {
     const answer = h.repo.triggers.get(key('dingtalk', 'cid-group', 'answer'))!
     expect(h.repo.triggers.disposition(answer.id)?.fanout).toEqual([ticket.id])
     expect(answer.threads).toEqual(h.repo.triggers.get(ticket.origin.triggerId)!.threads)
+    expect(answer.meta).toMatchObject({ answerToTicket: ticket.id, answerToQuestion: 'Choose A or B' })
     expect(h.executor.deliver).toHaveBeenCalled()
     expect(h.engine.receive(answer)).toBe('duplicate')
+    h.engine.report(ticket.id, { state: 'progress', summary: 'Applied A', question: null })
+    const count = h.outgoing.length
+    await receiveDingtalk(h.ctx, message('answer', { text: { content: `工单 ${ticket.id.slice(0, 8)} 选 A` } }))
+    expect(h.outgoing).toHaveLength(count)
+  })
+  it('refuses malformed, closed, ambiguous and cross-group answers without starting work, even on redelivery', async () => {
+    const h = harness(['cid-group', 'cid-second']), ticket = await h.accept()
+    const prefix = ticket.id.slice(0, 8), content = `回复工单 ${prefix}：选 B`
+    const receive = vi.spyOn(h.ctx, 'receive'), notify = vi.spyOn(h.ctx, 'notify')
+    await receiveDingtalk(h.ctx, message('no-question', { text: { content } }))
+    h.engine.report(ticket.id, { state: 'blocked', summary: 'Decision needed', question: 'A or B?' })
+    await receiveDingtalk(h.ctx, message('no-question', { text: { content } }))
+    expect(notify).toHaveBeenCalledTimes(1)
+    await receiveDingtalk(h.ctx, message('invalid', { text: { content: '回复工单 xyz：A' } }))
+    await receiveDingtalk(h.ctx, message('no-answer', { text: { content: `回复工单 ${prefix}：` } }))
+    await receiveDingtalk(h.ctx, message('cross', { conversationId: 'cid-second', text: { content } }))
+    expect(notify.mock.calls.at(-1)![0].channel.address.conversationId).toBe('cid-second')
+    await receiveDingtalk(h.ctx, message('different-bot', { robotCode: 'other-bot', text: { content } }))
+    const waiting = h.repo.tickets.get(ticket.id)!
+    h.repo.tickets.save({ ...waiting, id: prefix + '1'.repeat(24) })
+    await receiveDingtalk(h.ctx, message('ambiguous', { text: { content } }))
+    expect(receive).not.toHaveBeenCalled()
+    expect(notify).toHaveBeenCalledTimes(6)
+
+    // A full ID disambiguates the first ticket. A normal status question stays a new mention.
+    await receiveDingtalk(h.ctx, message('selected', { text: { content: `回复工单 ${ticket.id}：B` } }))
+    expect(receive.mock.calls.at(-1)![0].meta.answerToTicket).toBe(ticket.id)
+    await receiveDingtalk(h.ctx, message('status', { text: { content: `请问工单 ${prefix} 进度如何？` } }))
+    expect(receive.mock.calls.at(-1)![0].threads[0]!.id).toBe('cid-group:status')
+    h.engine.stopTicket(ticket.id)
+    const received = receive.mock.calls.length
+    await receiveDingtalk(h.ctx, message('ended', { text: { content: `回复工单 ${ticket.id}：B` } }))
+    expect(receive).toHaveBeenCalledTimes(received)
+    expect(notify).toHaveBeenCalledTimes(7)
+  })
+  it('allows a numbered answer only in the group that received this question on a multi-group ticket', async () => {
+    const h = harness(['cid-group', 'cid-second']), ticket = await h.accept()
+    // Attach a second group's conversation before the worker asks that person a question.
+    await receiveDingtalk(h.ctx, message('asker', { conversationId: 'cid-second' }))
+    const second = h.repo.triggers.get(key('dingtalk', 'cid-second', 'asker'))!
+    h.engine.attach(ticket.id, second.id)
+    h.engine.report(ticket.id, { state: 'blocked', summary: 'Ask in the second group', question: 'Which date?', askedBy: second.id })
+    h.engine.reply({ ticketId: ticket.id, purpose: 'attention', question: 'Which date?', text: 'Which date?' })
+    expect(h.outgoing.at(-1)?.channel).toEqual(second.channel)
+    const text = { content: `回复工单 ${ticket.id}：明天` }
+    await receiveDingtalk(h.ctx, message('wrong-group', { text }))
+    expect(h.repo.triggers.get(key('dingtalk', 'cid-group', 'wrong-group'))).toBeUndefined()
+    await receiveDingtalk(h.ctx, message('right-group', { conversationId: 'cid-second', text }))
+    expect(h.repo.triggers.get(key('dingtalk', 'cid-second', 'right-group'))).toMatchObject({ threads: second.threads,
+      meta: { answerToTicket: ticket.id, answerToQuestion: 'Which date?' } })
+  })
+  it('normalizes rich text and millisecond strings, and keeps bot echoes, DMs and empty media out of intake', async () => {
+    const h = harness(), receive = vi.spyOn(h.ctx, 'receive')
+    await receiveDingtalk(h.ctx, message('echo', { senderId: 'robot', chatbotUserId: 'robot' }))
+    await receiveDingtalk(h.ctx, message('dm', { conversationType: '1' }))
+    await receiveDingtalk(h.ctx, message('bad-date', { createAt: '99999999999999999' }))
+    const picture = { type: 'picture', downloadCode: 'private-fixture' }
+    await receiveDingtalk(h.ctx, message('only-image', { msgtype: 'richText', content: { richText: [picture] } }))
+    expect(receive).not.toHaveBeenCalled()
+    await receiveDingtalk(h.ctx, message('rich', { msgtype: 'richText', createAt: '1760000000000',
+      content: { richText: [{ text: '请看' }, picture, { text: '这个按钮' }] }, sessionWebhook: 'private-fixture' }))
+    const saved = h.repo.triggers.get(key('dingtalk', 'cid-group', 'rich'))!
+    expect(saved.text).toBe('请看[图片未读取]这个按钮')
+    expect(saved.at).toBe(new Date(1_760_000_000_000).toISOString())
+    expect(JSON.stringify(saved)).not.toContain('private-fixture')
   })
   it('routes only an explicitly identified answer, even with one pending question', async () => {
     const h = harness(), ticket = await h.accept()

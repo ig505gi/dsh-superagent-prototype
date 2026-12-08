@@ -3,6 +3,8 @@ import type { Reason } from './reasons.ts'
 
 /** Actor identity in the source's own vocabulary; Policy decides which actors may originate work on that Source. */
 export interface ActorRef { source: string; id: string }
+/** Human-facing sources where the dispatcher can answer directly in the originating conversation. */
+export const isFrontdeskSource = (source: string): boolean => source === 'paseo' || source === 'dingtalk'
 /** Thread identity; the rule that derives `id` from a native event belongs to the source. */
 export interface ThreadRef { source: string; id: string }
 /** Write-only address on a thread; the address format belongs to the source. */

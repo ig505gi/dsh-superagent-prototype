@@ -412,7 +412,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/server/main.ts` | Explicit configuration-file CLI entry |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
 | `src/sources/admission-context.ts` | The bounded window an assessment starts from: the first pages of a Trigger's Thread, read through its kind, and the messages around the Trigger |
-| `src/sources/dingtalk.ts` | DingTalk Stream intake, group scope and outbound application-bot messages |
+| `src/sources/dingtalk.ts` | DingTalk Stream connection, group scope and outbound application-bot messages |
+| `src/sources/dingtalk-trigger.ts` | Group mention normalization, sender-scoped conversation context and numbered ticket answers |
 | `src/sources/feishu-channel.ts` | The Feishu Channel: topic replies, `sent` or `gone` |
 | `src/sources/feishu-image.ts` | Reads a Feishu message's image as an attachment for the assessing Session |
 | `src/sources/feishu-loops.ts` | The Feishu loops: the event consumer, history recovery, chat names and polling of subscribed topics |

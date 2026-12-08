@@ -8,6 +8,11 @@ export function storeReads(db: DatabaseSync) {
   return {
   /** Newest first by arrival (`rowid`) order rather than trigger timestamp. */
   recentTriggers: (offset = 0, limit = 50): Trigger[] => db.prepare('SELECT value FROM trigger ORDER BY rowid DESC LIMIT ? OFFSET ?').all(limit, offset).map(row => JSON.parse(String(row.value)) as Trigger),
+  /** Earlier human messages in this sender's conversation, newest first, across independent ticket threads. */
+  recentBySender: (source: string, thread: string, sender: string, through: string, except: string, limit: number): Trigger[] =>
+    values(`SELECT value FROM trigger WHERE value ->> '$.channel.thread' = ? AND value ->> '$.actor.id' = ?
+      AND value ->> '$.source' = ? AND value ->> '$.human' = 1 AND at <= ? AND id <> ?
+      ORDER BY at DESC, rowid DESC LIMIT ?`, thread, sender, source, through, except, limit),
   /** Per-source trigger counts since `since`, plus the latest arrival timestamp across all time. */
   triggerStats: (since: string): Record<string, { received: number; filtered: number; lastAt: string }> => {
     const result: Record<string, { received: number; filtered: number; lastAt: string }> = {}

@@ -5,7 +5,7 @@ import type { Agent } from '../runtime/types.ts'
 import { mkdir, readdir, realpath, stat } from 'node:fs/promises'
 import { retireOwned } from '../infra/retention.ts'
 import { dirname, join } from 'node:path'
-import { key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
+import { isFrontdeskSource, key, latestAssignment, latestReport, liveTicket, runningAssignment, threadKey, waitsForPerson } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
@@ -145,7 +145,7 @@ const capped = (text: string, limit: number, read: string) =>
 export function triggerMessage(trigger: Trigger, link: { source_url?: string; source_url_read?: string }, note?: string, repliesTo?: Trigger) {
   return { trigger_id: trigger.id, from: trigger.actor.id, thread: threadKey(trigger.threads[0]!), at: trigger.at,
     ...capped(trigger.text, TRIGGER_CHARS, `trigger/${trigger.id}`), ...link, ...(note ? { routing_note: note } : {}),
-    ...(trigger.source === 'paseo' ? { reply_available: !!trigger.channel, conversation: trigger.meta.context ?? [],
+    ...(isFrontdeskSource(trigger.source) ? { reply_available: !!trigger.channel, conversation: trigger.meta.context ?? [],
       ...(typeof trigger.meta.answerToQuestion === 'string' ? { answering: { ticket_id: trigger.meta.answerToTicket,
         question: trigger.meta.answerToQuestion } } : {}) } : {}),
     ...(repliesTo ? { replies_to: { trigger_id: repliesTo.id, preview: repliesTo.text.replace(/\s+/g, ' ').slice(0, 160) } } : {}) }

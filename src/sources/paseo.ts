@@ -8,6 +8,7 @@ import { z } from 'zod'
 import { key, type ChannelRef, type Trigger } from '../core/index.ts'
 import { family } from '../kv.ts'
 import { sourceContext, type SourceContext } from './host.ts'
+import { frontdeskThreadContext } from './admission-context.ts'
 import type { ContextMessage, SourceKind } from './kind.ts'
 import { isPaseoNotification, PASEO_AGENT_ID, sendPaseo } from './paseo-channel.ts'
 
@@ -109,6 +110,9 @@ export async function receivePaseo(ctx: SourceContext, agentId: string, message:
     await ctx.receive(trigger)
     return
   }
+  const refused = key('paseo-answer-refused', trigger.id)
+  // The cursor may replay an answer after its question has changed or closed.
+  if (ctx.triggers.get(trigger.id) || ctx.receipt(refused)) return
   const matches = reply ? ctx.tickets.open().filter(ticket => ticket.id.startsWith(reply[1]!.toLowerCase())
     && ticket.attention && ctx.triggers.get(ticket.origin.triggerId)?.meta.agentId === agentId
     && ctx.triggers.get(ticket.origin.triggerId)?.source === SOURCE) : []
@@ -117,7 +121,7 @@ export async function receivePaseo(ctx: SourceContext, agentId: string, message:
   const thread = origin?.threads.find(ref => ref.source === SOURCE)
   const subscriptions = thread && ctx.threads.get(`${SOURCE}:${thread.id}`)?.subscriptions
   if (!ticket || !thread || !subscriptions?.includes(ticket.id) || subscriptions.some(id => id !== ticket.id)) {
-    ctx.notify({ id: key('paseo-answer-refused', trigger.id), channel: paseoChannel(agentId), kind: 'reply',
+    ctx.notify({ id: refused, channel: paseoChannel(agentId), kind: 'reply',
       text: '没有找到本会话中唯一匹配的待答工单，答案未转交，也没有创建新工单。请核对问题通知中的工单号，并使用：回复工单 <工单号前8位>：<你的答案>。' })
     return
   }
@@ -193,12 +197,7 @@ export const paseoKind: SourceKind<PaseoConfig> = {
     send: (host, message) => host.commands.paseoSend ? host.commands.paseoSend(message) : sendPaseo(message), link: () => ({ url: '', label: { zh: 'Paseo 会话', en: 'Paseo conversation' } }) },
   scope: ({ meta }, config) => config.sessions.some(item => item.id === meta.agentId)
     ? { listened: true, observed: true, row: String(meta.agentId) } : { listened: false, reason: 'session_not_allowed' },
-  threadContext: {
-    messageId: trigger => String(trigger.meta.messageId ?? ''),
-    read: async (_commands, trigger, part) => part !== 'thread' ? { messages: [], body: {}, status: 'not_available' }
-      : { messages: [...Array.isArray(trigger.meta.context) ? trigger.meta.context as ChatMessage[] : [],
-        { id: String(trigger.meta.messageId), from: OPERATOR, at: trigger.at, text: trigger.text }], body: {} },
-  },
+  threadContext: frontdeskThreadContext,
   policy: {
     schema: z.object({ allowed: z.array(z.object({ id: z.string().trim().min(1), name: z.string().trim().max(100).optional() }).strict()).default([]) }).strict(),
     fields: [{ key: 'allowed', type: 'rows', label: { zh: '能发起工作的本机用户', en: 'Local users who may originate work' },
