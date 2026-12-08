@@ -49,7 +49,7 @@ export async function sendDingtalk(_host: Pick<SourceContext, 'commands'>, messa
   }
   const token = z.looseObject({ accessToken: z.string().min(1) }).parse(await request('https://api.dingtalk.com/v1.0/oauth2/accessToken',
     { appKey: account.clientId, appSecret: account.clientSecret })).accessToken
-  const text = message.ticketId ? `${message.text}\n\n工单号：${message.ticketId}\n如需回答，请 @ 机器人发送：回复工单 ${message.ticketId.slice(0, 8)}：<你的答案>` : message.text
+  const text = message.ticketId ? `${message.text}\n\n如需追问，请 @ 机器人发送：回复工单 ${message.ticketId.slice(0, 8)}：<你的回答>` : message.text
   z.looseObject({ processQueryKey: z.string().min(1) }).parse(await request('https://api.dingtalk.com/v1.0/robot/groupMessages/send',
     { robotCode, openConversationId: conversationId, msgKey: 'sampleMarkdown', msgParam: JSON.stringify({ title: '任务通知', text }) }, token))
   return 'sent'
