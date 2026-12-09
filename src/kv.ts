@@ -6,6 +6,7 @@ import type { PromptVersion } from './app/prompts.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
+import type { ChannelRef, StoredImageRef } from './core/index.ts'
 
 /** Key of a KV record whose value has type `V`; a plain string represents an untyped key. */
 export type Key<V> = string & { readonly __value?: V }
@@ -17,6 +18,46 @@ export const record = <V>(key: string) => key as Key<V>
 export function family<V, A extends unknown[] = [string]>(prefix: string, format = (...name: A) => name.join(':')): Family<V, A> {
   return Object.assign((...name: A) => `${prefix}${format(...name)}` as Key<V>, { prefix })
 }
+
+export type PendingDeployState = 'merging' | 'awaiting_pipeline' | 'awaiting_decision' | 'deploying' | 'play_rejected' | 'reporting'
+  | 'reported' | 'held' | 'manual' | 'failed'
+export interface PendingDeploy {
+  ticketId: string
+  mrIid: number
+  targetBranch: string
+  sourceHeadSha: string
+  /** A merge intent is cleared on a confirmed SHA conflict, while its retry budget survives. */
+  mergeRequestedSha?: string
+  /** The SHA explicitly refused with HTTP 409; wait for the MR to refresh before trying a different SHA. */
+  mergeConflictSha?: string
+  mergeAttempts: number
+  mergeStartedAt?: string
+  mergeCommitSha?: string
+  channel?: ChannelRef
+  ticketTitle: string
+  originText: string
+  afterAttachment?: StoredImageRef
+  quietUntilDeployed: boolean
+  state: PendingDeployState
+  decision?: 'deploy' | 'manual'
+  decisionSummary?: string
+  decisionReason?: string
+  pipelineId?: number
+  deployJobId?: number
+  /** Job configuration used to prepare the complete diff and deployment decision. */
+  gateJobs?: { deployJob: string; deployVerifyJobs: string[] }
+  /** A definite HTTP refusal must survive a restart before the follow-up job read. */
+  playRejectionCode?: number
+  deadlineAt?: string
+  terminalReason?: string
+  /** Start of the current phase, independent of polling errors and decision updates. */
+  stateStartedAt?: string
+  apiErrorCount?: number
+  apiErrorSince?: string
+  updatedAt: string
+}
+export const activeDeploy = (record: PendingDeploy): boolean =>
+  record.state !== 'reported' && record.state !== 'held' && record.state !== 'manual' && record.state !== 'failed'
 
 export const KV = {
   /** Store: current database schema version. */
@@ -48,8 +89,9 @@ export const KV = {
     stream: family<{ since: string; started: Record<string, string>; etag?: string }, [stream: string]>('github-stream:'),
     branchCi: record<{ branch?: string; failures?: string[]; revision: number }>('github-branch-ci'),
     ci: family<{ fingerprint: string; revision: number }, [number: number]>('github-ci:') },
-  /** GitLab: last observed pipeline of each merge request owned by a ticket. */
-  gitlab: { ci: family<{ fingerprint: string; revision: number }, [number: number]>('gitlab-ci:') },
+  /** GitLab: CI observation and durable automatic delivery, both indexed by project-local MR IID. */
+  gitlab: { ci: family<{ fingerprint: string; revision: number }, [number: number]>('gitlab-ci:'),
+    pendingDeploy: family<PendingDeploy, [iid: number]>('gitlab-pending-deploy:') },
   /**
    * Feishu Source: known chats (`true` for direct messages); per-chat history cursor and active topics mapped from topic ID
    * to last-seen timestamp; and per-polled-thread seen message IDs and initialization flag.

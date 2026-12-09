@@ -230,3 +230,44 @@ it('retires only this report’s new images after a later save or report validat
   expect(h.attachments.has(oldId)).toBe(true)
   expect(h.runtime.store.tickets.get(ticket.id)).toEqual(previous)
 })
+
+it('saves an explicitly named after-only image, shares it with duplicate screenshots, and never infers an after image', async () => {
+  const { cwd, report, current, sessionId } = await workspace()
+  const after = 'evidence/after.png', before = 'evidence/before.png'
+  await Promise.all([after, before].map(path => writeFile(join(cwd, path), png)))
+  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'After only', after_screenshot: after })
+  expect(current()!.afterAttachment).toEqual(current()!.attachments?.[0])
+  expect(current()!.attachments).toHaveLength(1)
+  const calls = vi.mocked(h.attachments.saveImage).mock.calls.length
+  await report([after, before, after], { after_screenshot: after })
+  expect(current()!.attachments).toHaveLength(2)
+  expect(current()!.afterAttachment).toEqual(current()!.attachments?.[0])
+  expect(current()!.afterAttachment).not.toEqual(current()!.attachments?.[1])
+  expect(h.attachments.saveImage).toHaveBeenCalledTimes(calls + 2)
+  await report([before, after])
+  expect(current()!.attachments).toHaveLength(2)
+  expect(current()!.afterAttachment).toBeUndefined()
+})
+
+it('rejects an invalid after_screenshot through the same path, format and combined batch checks', async () => {
+  const { cwd, report, current, ticket } = await workspace()
+  const valid = 'evidence/valid.png', outside = join(h.directory, 'outside.png')
+  await writeFile(join(cwd, valid), png)
+  await writeFile(outside, png)
+  await symlink(outside, join(cwd, 'linked.png'))
+  await symlink(h.directory, join(cwd, 'linked-dir'))
+  await writeFile(join(cwd, 'invalid.png'), 'invalid')
+  const oversized = Buffer.alloc(10_000_001); png.copy(oversized)
+  await writeFile(join(cwd, 'oversized.png'), oversized)
+  await report([valid], { after_screenshot: valid })
+  const previous = h.runtime.store.tickets.get(ticket.id), calls = vi.mocked(h.attachments.saveImage).mock.calls.length
+  for (const path of [outside, '../outside.png', 'linked.png', 'linked-dir/outside.png', 'invalid.png', 'oversized.png', 'missing.png']) {
+    await expect(report([valid], { after_screenshot: path })).rejects.toThrow()
+    expect(h.runtime.store.tickets.get(ticket.id)).toEqual(previous)
+  }
+  const paths = Array.from({ length: 6 }, (_, i) => `evidence/${i}.png`)
+  await Promise.all(paths.map(path => writeFile(join(cwd, path), png)))
+  await expect(report(paths, { after_screenshot: valid })).rejects.toThrow()
+  expect(h.attachments.saveImage).toHaveBeenCalledTimes(calls)
+  expect(current()!.afterAttachment).toEqual(current()!.attachments?.[0])
+})

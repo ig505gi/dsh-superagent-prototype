@@ -93,6 +93,34 @@ it('renders each Source\'s settings from its kind\'s fields and saves one Source
   expect(server.revisions['source:github']).toBe(6)
 })
 
+it('renders optional GitLab delivery fields with their effective defaults and saves edits without setup changes', async () => {
+  server.settings.sources.gitlab = { enabled: true, config: { host: 'gitlab.example.com', project: 'acme/widgets', cli: 'glab' } }
+  await mount()
+  await click(zh['tab.source'])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  const card = document.getElementById('dt-source-gitlab')!
+  const toggle = (name: string) => find(name, '[role="switch"]')
+  expect(toggle('宿主自动合并').getAttribute('aria-checked')).toBe('false')
+  expect(toggle('自动部署测试').getAttribute('aria-checked')).toBe('false')
+  await click(card.querySelector<HTMLElement>('[data-disclosure-row]')!)
+  expect(toggle('部署完成前保持静默').getAttribute('aria-checked')).toBe('true')
+  expect(field<HTMLInputElement>('目标分支').value).toBe('main')
+  expect(field<HTMLInputElement>('测试部署作业').value).toBe('deploy_test')
+  expect(field<HTMLInputElement>('最多变更文件数').value).toBe('5')
+  expect(field<HTMLInputElement>('最多增删行数').value).toBe('200')
+  expect(field<HTMLInputElement>('裁决时限 / 秒').value).toBe('300')
+  expect(field<HTMLInputElement>('自动部署等待时限 / 秒').value).toBe('1800')
+  await click(toggle('宿主自动合并'))
+  await click(toggle('自动部署测试'))
+  await click(toggle('部署完成前保持静默'))
+  await type(field<HTMLInputElement>('最多变更文件数'), '4')
+  await type(field<HTMLInputElement>('自动部署等待时限 / 秒'), '900')
+  await act(async () => { card.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) }); await settle()
+  expect(server.settings.sources.gitlab?.config).toMatchObject({ autoMerge: true, autoDeploy: true, quietUntilDeployed: false,
+    deployMaxFiles: 4, deployWaitSeconds: 900, host: 'gitlab.example.com', project: 'acme/widgets', cli: 'glab' })
+  expect(server.settings.sources.gitlab?.config).not.toHaveProperty('deployMaxLines')
+})
+
 it('shows the account each CLI signs in as, and keeps a saved CLI on screen while dsh-superagent restarts', async () => {
   await mount()
   await click(tab(zh['tab.settings']))

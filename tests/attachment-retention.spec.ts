@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it } from 'vitest'
 import { activeAttachmentIds, ATTACHMENT_RETENTION_MS, retireUnusedAttachments } from '../src/app/attachment-retention.ts'
 import { Store } from '../src/app/store.ts'
 import type { StoredImageRef, Ticket, Trigger } from '../src/core/index.ts'
+import { KV, type PendingDeployState } from '../src/kv.ts'
 import { RuntimeState, type Delivery } from '../src/runtime/state.ts'
 import { trashSync } from './fixtures/trash.ts'
 
@@ -96,4 +97,25 @@ it('retains every historical report attachment on a live assignment even after a
   expect([...activeAttachmentIds(store, ledger, new Date(cutoff).toISOString())].sort()).toEqual([first.id, second.id, incomplete.id].sort())
   expect(retireUnusedAttachments(root, store, ledger, { now })).toEqual([unused.id])
   expect(readdirSync(join(root, 'attachments')).sort()).toEqual([first.id, second.id, incomplete.id].sort())
+})
+
+it('protects explicitly selected after images for every nonterminal pending deployment after the ticket ends', () => {
+  const states: PendingDeployState[] = ['merging', 'awaiting_pipeline', 'awaiting_decision', 'deploying', 'play_rejected', 'reporting', 'reported', 'held', 'manual', 'failed']
+  const refs = states.map((state, index) => {
+    const iid = index + 1, image = file(`e${iid}`), id = `ticket-${iid}`
+    store.tickets.save(ticket(id, image, 'origin', true))
+    store.set(KV.gitlab.pendingDeploy(iid), { ticketId: id, mrIid: iid, targetBranch: 'main', sourceHeadSha: 'source',
+      mergeCommitSha: 'merged', mergeAttempts: 1, ticketTitle: id, originText: '', afterAttachment: image, quietUntilDeployed: true,
+      state, updatedAt: old })
+    return image.id
+  })
+  const since = new Date(cutoff).toISOString()
+  expect([...activeAttachmentIds(store, ledger, since)].sort()).toEqual(refs.slice(0, 6).sort())
+  expect(retireUnusedAttachments(root, store, ledger, { now }).sort()).toEqual(refs.slice(6).sort())
+  for (let iid = 1; iid <= 6; iid++) {
+    const record = store.get(KV.gitlab.pendingDeploy(iid))!
+    store.set(KV.gitlab.pendingDeploy(iid), { ...record, state: 'reported' })
+  }
+  expect([...activeAttachmentIds(store, ledger, since)]).toEqual([])
+  expect(retireUnusedAttachments(root, store, ledger, { now }).sort()).toEqual(refs.slice(0, 6).sort())
 })

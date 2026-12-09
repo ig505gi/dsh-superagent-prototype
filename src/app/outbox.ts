@@ -7,6 +7,9 @@ import { PermanentAttachmentError, type SourceAttachments } from '../sources/kin
 import { FAILURES_BEFORE_ERROR, Later, type Effects } from './effects.ts'
 import type { Store } from './store.ts'
 
+const attachmentFailure = (error: unknown): boolean =>
+  error instanceof PermanentAttachmentError || (error as NodeJS.ErrnoException | null)?.code === 'ENOENT'
+
 export interface OutboxHost {
   readonly store: Pick<Store, 'atomic' | 'receipts'>
   readonly effects: Pick<Effects, 'enqueue' | 'cancel' | 'handle' | 'idle'>
@@ -30,7 +33,9 @@ export class Outbox implements OutboxPort {
     // Validate IM reply length here; acknowledgements are already validated when decided.
     if (message.kind === 'reply' && (message.channel.source === 'feishu' || message.channel.source === 'dingtalk')) checkedImText(message.text)
     if (message.attachments?.length && (!this.host.attachments || !this.host.sources.supportsAttachments(message.channel, message.attachments))) {
-      throw new UserError('attachmentUnsupported', { source: message.channel.source })
+      if (message.kind !== 'notice') throw new UserError('attachmentUnsupported', { source: message.channel.source })
+      const { attachments: _images, ...text } = message
+      message = text
     }
     const { store, effects } = this.host
     store.atomic(() => { if (store.receipts.add(message)) effects.enqueue('reply', message.id, {}) })
@@ -49,22 +54,35 @@ export class Outbox implements OutboxPort {
     const receipt = store.receipts.get(id)
     if (receipt?.status !== 'pending') return
     if (!sources.instance(receipt.channel.source)?.enabled) throw new Later('The Source is off or not installed')
-    const images = receipt.attachments ?? []
+    let message = receipt
     try {
-      if (images.length && (!attachments || !sources.supportsAttachments(receipt.channel, images)
-        || images.some(image => !attachments.has(image.id)))) {
-        store.receipts.settle(receipt, 'attachmentUnsupported'); return
+      const images = message.attachments ?? []
+      if (images.length) {
+        try {
+          if (!attachments || !sources.supportsAttachments(message.channel, images) || images.some(image => !attachments.has(image.id))) {
+            throw new PermanentAttachmentError('Notice or reply attachments are unavailable')
+          }
+        } catch (error) {
+          if (message.kind !== 'notice') throw error
+          message = store.receipts.omitAttachments(id)
+        }
       }
       // Hold later messages for the same ticket and conversation behind an earlier pending message until it exceeds the failure threshold.
       if (store.receipts.behind(id, FAILURES_BEFORE_ERROR)) throw new Later('An earlier message of this ticket to this conversation waits')
       if (!sources.channelAllowed(receipt.channel)) { store.receipts.settle(receipt, 'channelIgnored'); return }
       // A permanently unreachable target (such as a recalled message or deleted Issue) settles as `channelGone` so its receipt prevents retries.
-      const result = await sources.send(receipt, commands, attachments)
+      let result
+      try { result = await sources.send(message, commands, attachments) }
+      catch (error) {
+        if (message.kind !== 'notice' || !message.attachments?.length || !attachmentFailure(error)) throw error
+        message = store.receipts.omitAttachments(id)
+        result = await sources.send(message, commands, attachments)
+      }
       if (result === 'waiting') throw new Later('The Source is not installed')
-      store.receipts.settle(receipt, result === 'gone' ? 'channelGone' : 'sent')
+      store.receipts.settle(message, result === 'gone' ? 'channelGone' : 'sent')
     } catch (error) {
-      if (images.length && (error instanceof PermanentAttachmentError || (error as NodeJS.ErrnoException | null)?.code === 'ENOENT')) {
-        store.receipts.settle(receipt, 'attachmentUnsupported'); return
+      if (message.attachments?.length && attachmentFailure(error)) {
+        store.receipts.settle(message, 'attachmentUnsupported'); return
       }
       throw error
     }

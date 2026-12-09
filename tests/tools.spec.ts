@@ -6,7 +6,7 @@ import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
+import { IM_WORDS, NOTE_WORDS, wordCount } from '../src/infra/text.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host
@@ -266,6 +266,25 @@ it('checks an acknowledgement against the IM word limit, not a character count',
   const accept = (acknowledgement: string) => h.route({ kind: 'accept', trigger_id: trigger.id, title: 'Fix', worktree_name: 'fix-regression', acknowledgement })
   await expect(accept(words(IM_WORDS + 1))).rejects.toThrow(`at most ${IM_WORDS} words`)
   expect(await accept(words(IM_WORDS))).toMatchObject({ decision: 'accept', ticket: { title: 'Fix' } })
+})
+
+it('checks the full deployment notice including its prefix, and atomically fixes the first decision for the exact SHA', async () => {
+  const store = h.runtime.store, mr_iid = 69, sha = 'a'.repeat(40), name = KV.gitlab.pendingDeploy(mr_iid)
+  store.set(name, { ticketId: 'ticket', mrIid: mr_iid, ticketTitle: 'Fix', originText: '', targetBranch: 'main', sourceHeadSha: 'b'.repeat(40),
+    mergeCommitSha: sha, mergeAttempts: 1, quietUntilDeployed: true, state: 'awaiting_decision',
+    deadlineAt: new Date(Date.now() + 60_000).toISOString(), updatedAt: new Date().toISOString() })
+  const tool = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_deploy_decide', { mr_iid, sha, action: 'deploy', ...args })
+  const limit = IM_WORDS - wordCount(`!${mr_iid} 部署成功：`)
+  expect(await tool({ summary: words(limit + 1) })).toMatchObject({ status: 'refused', reason: expect.stringContaining('maximum is 100') })
+  expect(await tool({ sha: 'c'.repeat(40), summary: '更新完成。' })).toMatchObject({ status: 'refused' })
+  expect(await tool({ summary: 'HTTP://example.invalid' })).toMatchObject({ status: 'refused' })
+  expect(await tool({ summary: '更新完成。\n' })).toMatchObject({ status: 'refused' })
+  expect(store.get(name)?.decision).toBeUndefined()
+  expect(await tool({ summary: words(limit) })).toEqual({ status: 'recorded' })
+  const fixed = store.get(name)
+  expect(await tool({ summary: '重新措辞' })).toEqual({ status: 'reused' })
+  expect(await tool({ action: 'manual' })).toMatchObject({ status: 'refused' })
+  expect(store.get(name)).toEqual(fixed)
 })
 
 it('saves a settings block by name, a Source\'s block with the Source\'s id', async () => {

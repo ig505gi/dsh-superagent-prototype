@@ -432,10 +432,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/sources/github-read.ts` | CI snapshots, repository reads, the `github/` resources, and `githubThreadContext`: an Issue's or pull request's conversation by page |
 | `src/sources/github-trigger.ts` | GitHub comments, reviews, Issue bodies and CI changes as Triggers, and GitHub addresses |
 | `src/sources/github.ts` | The GitHub kind and plugin entry, exported as `./github-watch`: a poll round of notifications, the pull requests of open Tickets with their CI, and subscribed Threads |
-| `src/sources/gitlab-api.ts` | `glab api` calls against the deployment's instance: the URL-encoded project path, one validated record, a flattened list, and a write |
+| `src/sources/gitlab-api.ts` | `glab api` calls against the deployment's instance: scoped records, writes and explicit GitLab 9.0.2 pagination |
+| `src/sources/gitlab-deploy.ts` | Durable host merge and test-deployment gates, commit/job verification, main Session decisions and final notices |
 | `src/sources/gitlab-mr.ts` | GitLab merge request binding, close observation and terminal notices |
 | `src/sources/gitlab-trigger.ts` | GitLab notes, Issue and merge request bodies, and pipelines as Triggers, with the kind-prefixed Thread ids and GitLab addresses |
-| `src/sources/gitlab.ts` | The GitLab Source: polls ticket-bound merge requests and their current-head pipeline |
+| `src/sources/gitlab.ts` | The GitLab Source: polls ticket-bound merge requests and CI, plus pending automatic deliveries after ticket closure |
 | `src/sources/host.ts` | `SourceHost`, `SourceContext`, `Health`, `health` and the fixed health texts |
 | `src/sources/kind.ts` | The `SourceKind` protocol |
 | `src/sources/paseo-channel.ts` | Paseo notifications through the local daemon SDK, stable transport message IDs, and notification markers excluded from human intake |
@@ -473,6 +474,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/frontdesk.spec.ts` | The dispatcher prompt's guarded main-branch sync against local Git repositories |
 | `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/gitlab-api.spec.ts` | The `glab api` calls, and GitLab links, senders and triggers |
+| `tests/gitlab-autodeploy.spec.ts` | GitLab 9.0.2 API compatibility, automatic merge/deploy state transitions, quiet delivery, decision locks and final notice fallback |
 | `tests/gitlab-dingtalk.spec.ts` | DingTalk intake, questions, atomic group image sends and media cache; GitLab MR binding, pipeline changes and merge notices |
 | `tests/gitlab-trigger.spec.ts` | The `glab api` calls, and GitLab links, senders and triggers |
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |

@@ -285,6 +285,11 @@ export class Store implements Repositories {
       const receipt: Receipt = { ...message, status: 'pending' }
       return Number(this.db.prepare('INSERT OR IGNORE INTO outbox (id, value) VALUES (?, ?)').run(message.id, JSON.stringify(receipt)).changes) > 0
     },
+    /** A notice can fall back to text under its original receipt ID, even across retries. */
+    omitAttachments: (id: string): Receipt => {
+      this.db.prepare("UPDATE outbox SET value = json_remove(value, '$.attachments') WHERE id = ? AND value ->> '$.status' = 'pending'").run(id)
+      return this.receipts.get(id)!
+    },
     /**
      * Marks a pending receipt as sent or dropped (with drop reason and timestamp), recreating the receipt if the message
      * was withdrawn while being sent so its ID cannot be queued again.

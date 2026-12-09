@@ -807,6 +807,22 @@ describe('DingTalk outbound images', () => {
     expect(JSON.parse(body.msgParam)).toEqual({ photoURL: '@media-id' })
   })
 
+  it('sends one deployment notice with only the after image and no follow-up tail or result link', async () => {
+    const h = harness(), after = ref('after.png')
+    const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ accessToken, expireIn: 7200 }))
+      .mockResolvedValueOnce(Response.json({ errcode: 0, media_id: '@after-media' }))
+      .mockResolvedValueOnce(Response.json({ processQueryKey: 'sent' }))
+    vi.stubGlobal('fetch', fetchMock)
+    expect(await sendDingtalk(h.ctx, { id: key('gitlab-deploy-final', '69', 'merge-sha'), channel, kind: 'notice',
+      text: '!69 部署成功：按钮文案已调整。', attachments: [after] })).toBe('sent')
+    expect(h.attachments.read).toHaveBeenCalledExactlyOnceWith(after.id)
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    const body = JSON.parse(String(fetchMock.mock.calls[2]![1]?.body))
+    expect(body.msgKey).toBe('sampleMarkdown')
+    expect(JSON.parse(body.msgParam).text).toBe('!69 部署成功：按钮文案已调整。\n\n![after.png](@after-media)')
+    expect(JSON.parse(body.msgParam).text).not.toMatch(/回复工单|https?:\/\//)
+  })
+
   it.each([
     () => new Response('private auth diagnostic', { status: 401 }),
     () => Response.json({ errcode: 40014, errmsg: 'private auth diagnostic' }),

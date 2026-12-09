@@ -91,6 +91,15 @@ export async function saveReportScreenshots(attachments: SourceAttachments | und
   }
 }
 
+/** An explicitly named after image is part of the same validated batch and shares its stored reference. */
+export async function saveReportEvidence(storage: SourceAttachments | undefined, cwd: string, paths: readonly string[],
+  afterPath: string | undefined, signal: AbortSignal): Promise<{ attachments: StoredImageRef[]; afterAttachment?: StoredImageRef }> {
+  const batch = [...new Set(afterPath === undefined ? paths : [...paths, afterPath])]
+  const attachments = await saveReportScreenshots(storage, cwd, batch, signal)
+  const afterAttachment = afterPath === undefined ? undefined : attachments[batch.indexOf(afterPath)]
+  return { attachments, afterAttachment }
+}
+
 /** Only the new, uncommitted images of this report may be retired on failure. */
 export async function retireReportScreenshots(attachments: SourceAttachments | undefined, images: readonly StoredImageRef[]): Promise<void> {
   if (!attachments) return

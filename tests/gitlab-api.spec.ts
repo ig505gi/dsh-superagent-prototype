@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import { call, get, gitlabTarget, list, scoped, send } from '../src/sources/gitlab-api.ts'
+import { call, get, gitlabTarget, list, pages, scoped, send } from '../src/sources/gitlab-api.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 
 const deployment = testDeployment({ forge: { ...testDeployment().forge, kind: 'gitlab', host: 'gitlab.example.com', cli: '/opt/agent tools/glab' },
@@ -43,6 +43,23 @@ describe('GitLab calls', () => {
     expect(tally.skipped).toBe(1)
     // An endpoint that answers with no records at all prints nothing.
     expect(await list(cli('').commands, target, schema, 'issues')).toEqual([])
+  })
+  it('follows X-Total-Pages when X-Next-Page is missing, even on a short page', async () => {
+    const { run, commands } = cli('HTTP/1.1 200 OK\r\nX-Total-Pages: 2\r\n\r\n[2]')
+    run.mockResolvedValueOnce('HTTP/1.1 200 OK\r\nx-total-pages: 2\r\n\r\n[1]')
+    expect(await pages(commands, target, z.number(), 'pipelines', { maxPages: 2 })).toEqual([1, 2])
+    expect(run.mock.calls.map(([, args]) => args[1])).toEqual([
+      'projects/group%2Fsub%2Fwidgets/pipelines?per_page=100&page=1', 'projects/group%2Fsub%2Fwidgets/pipelines?per_page=100&page=2',
+    ])
+  })
+  it('rejects truncation indicated only by X-Total-Pages at the page limit', async () => {
+    const { run, commands } = cli('HTTP/1.1 200 OK\r\nX-Total-Pages: 2\r\n\r\n[1]')
+    await expect(pages(commands, target, z.number(), 'pipelines', { maxPages: 1 })).rejects.toThrow('1-page limit')
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+  it('checks both pagination headers when they report different bounds', async () => {
+    const { commands } = cli('HTTP/1.1 200 OK\r\nX-Total-Pages: 1\r\nX-Next-Page: 2\r\n\r\n[1]')
+    await expect(pages(commands, target, z.number(), 'pipelines')).rejects.toThrow('invalid next page')
   })
   it('creates a record with POST and reads the answer back', async () => {
     const { run, commands } = cli('{"id":900,"body":"Done"}')

@@ -54,7 +54,8 @@ export function assignmentLine(ticket: Ticket, item: Ticket['assignments'][numbe
   const attachments = reportAttachmentReads(ticket.id, storedImages(item.report?.attachments))
   return { id: item.id, state: item.state, at: item.createdAt, ...(item.endedReason ? { ended_reason: reasonText({ code: item.endedReason }) } : {}),
     ...(item.report ? { report: { state: item.report.state, at: item.report.at, preview: preview(item.report.summary).slice(0, 100),
-      chars: item.report.summary.length, read: `ticket/${ticket.id}/report/${item.id}`, ...(attachments.length ? { attachments } : {}) } } : {}) }
+      chars: item.report.summary.length, read: `ticket/${ticket.id}/report/${item.id}`, ...(attachments.length ? { attachments } : {}),
+      ...(item.report.afterAttachment ? { after_attachment_id: item.report.afterAttachment.id } : {}) } } : {}) }
 }
 export function newestPage<T, L>(items: readonly T[], offset: number, size: number, line: (item: T) => L, next: string) {
   const newest = items.slice().reverse()

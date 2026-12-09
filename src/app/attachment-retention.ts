@@ -7,6 +7,7 @@ import { realpathWithinSync } from '../infra/paths.ts'
 import type { RuntimeState } from '../runtime/state.ts'
 import type { Store } from './store.ts'
 import type { EffectPayloads } from './effects.ts'
+import { activeDeploy, KV } from '../kv.ts'
 
 export const ATTACHMENT_RETENTION_MS = 30 * 24 * 60 * 60_000
 
@@ -35,6 +36,7 @@ export function activeAttachmentIds(store: Store, runtime: RuntimeState, since: 
     for (const assignment of ticket.assignments) {
       images(assignment.attachments)
       images(assignment.report?.attachments)
+      add(assignment.report?.afterAttachment?.id)
     }
     triggerIds.add(ticket.origin.triggerId)
     for (const id of ticket.origin.triggerIds) triggerIds.add(id)
@@ -57,6 +59,10 @@ export function activeAttachmentIds(store: Store, runtime: RuntimeState, since: 
   )`).iterate(since)
   for (const row of rows) trigger(JSON.parse(String(row.value)) as Trigger)
   for (const receipt of store.receipts.waiting()) images(receipt.attachments)
+  for (const key of store.keys(KV.gitlab.pendingDeploy)) {
+    const pending = store.get(key)
+    if (pending && activeDeploy(pending)) add(pending.afterAttachment?.id)
+  }
   for (const row of store.db.prepare("SELECT value FROM effect WHERE kind = 'relay'").iterate()) {
     const relay = JSON.parse(String(row.value)) as EffectPayloads['relay']
     images(relay.images); reads(relay.text)

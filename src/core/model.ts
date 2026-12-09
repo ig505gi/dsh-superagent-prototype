@@ -275,7 +275,7 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string; attachments?: readonly StoredImageRef[] }
+  report?: { state: ReportState; summary: string; at: string; attachments?: readonly StoredImageRef[]; afterAttachment?: StoredImageRef }
   /** Images accumulated across all reports of this assignment. Older records may only have report.attachments. */
   attachments?: readonly StoredImageRef[]
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */

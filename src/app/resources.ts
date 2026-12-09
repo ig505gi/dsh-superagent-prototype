@@ -7,6 +7,7 @@ import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
 import { feishuRef } from '../sources/feishu.ts'
 import { feishuTriggerId } from '../sources/feishu-trigger.ts'
 import { dingtalkContextMessage } from '../sources/dingtalk-context.ts'
+import { mergeRequestsOf } from '../sources/gitlab-mr.ts'
 import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inputLine, newestPage, preview, textPage, threadCard, ticketCard,
   ticketDetails, triggerCard, type TicketThread } from './cards.ts'
 import { threadTitle } from './views/records.ts'
@@ -276,7 +277,12 @@ const ROUTES: readonly Route[] = [
         ({ thread: key, ...context ? { context: true } : {}, ...bound.has(key) ? { bound: true } : {} })
       const threads = [...subscribed.map(thread => marked(thread.key, !!thread.context?.includes(id))),
         ...[...bound].filter(key => !subscribed.some(thread => thread.key === key)).map(key => marked(key, false))]
-      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry }
+      const deployments = ticketId ? [] : mergeRequestsOf(ticket).flatMap(iid => {
+        const record = host.store.get(KV.gitlab.pendingDeploy(iid))
+        return record?.ticketId !== ticket.id ? [] : [{ mr_iid: iid, sha: record.mergeCommitSha, state: record.state,
+          ...(record.decision ? { action: record.decision } : {}), ...(record.terminalReason ? { reason: record.terminalReason } : {}) }]
+      })
+      return { ...ticketDetails(ticket, threads, batchOf(host, ticket), !!ticketId), ...retry, ...(deployments.length ? { deployments } : {}) }
     }
     if (section === 'assignments' || section === 'inputs') {
       if (part !== undefined) throw new Error('Unknown context resource')

@@ -1,5 +1,5 @@
 /** Host and context interfaces connecting Source plugins to the application; also imported by the web panel, so it must not import Node-only modules. */
-import type { ChannelRef, ReceiveResult, OutboundMessage, ReplyStatus, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
+import type { ChannelRef, ReceiveResult, OutboundMessage, ReplyStatus, StoredImageRef, Thread, ThreadFact, ThreadRef, Ticket, Trigger } from '../core/index.ts'
 import type { Commands } from '../infra/commands.ts'
 import type { Deployment } from '../deployment.ts'
 import type { SourceRegistry } from './registry.ts'
@@ -42,6 +42,10 @@ export interface SourceContext {
   config<C extends Record<string, unknown>>(kind: string): C | undefined
   /** Ingests a trigger into the Engine and schedules the next evaluation pass; callers should await completion before advancing read cursors. */
   receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  /** Queue a durable, idempotent steering relay to the main Session. */
+  mainRelay(id: string, text: string): void
+  /** Whether processing (including new automatic delivery actions) is paused. */
+  processingPaused(): boolean
   atomic<T>(work: () => T): T
   /** Source-scoped KV records (such as read cursors); setting `undefined` removes an entry. */
   state: { get<V>(key: Key<V>): V | undefined; set<V>(key: Key<V>, value: V | undefined): void; keys<V>(family: Family<V, never>): Key<V>[] }
@@ -75,6 +79,9 @@ export interface SourceContext {
   receipt(id: string): (OutboundMessage & { status: ReplyStatus }) | undefined
   /** Most recent confirmed direct answer to one of this Source's triggers. */
   directAnswer(trigger: Trigger): (OutboundMessage & { status: ReplyStatus }) | undefined
+  /** Status of a notice queued through the shared outbox, including notices sent to another Source. */
+  noticeStatus(id: string): ReplyStatus | undefined
+  supportsAttachments(channel: ChannelRef, images: readonly StoredImageRef[]): boolean
   notify(message: OutboundMessage): void
   /** Reports the state of one of this kind's declared health entries; throws for undeclared entry names. */
   report(entry: string, health: Health): void

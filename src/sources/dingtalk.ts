@@ -32,7 +32,7 @@ export async function sendDingtalk(host: SourceChannelHost, message: OutboundMes
     let bytes = 0
     for (const image of images) {
       const data = await storage.read(image.id).catch(error => {
-        if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
+        if (message.kind === 'notice' || (error as NodeJS.ErrnoException | null)?.code === 'ENOENT') {
           throw new PermanentAttachmentError('A DingTalk image attachment is unavailable')
         }
         throw error
@@ -41,7 +41,10 @@ export async function sendDingtalk(host: SourceChannelHost, message: OutboundMes
       if (data.byteLength > storage.imageLimits.maxImageBytes || bytes > Math.min(20_000_000, storage.imageLimits.maxMessageImageBytes)) {
         throw new PermanentAttachmentError('DingTalk image byte limit exceeded')
       }
-      const mediaId = await uploadDingtalkImage(account, image, data, authenticate)
+      const mediaId = await uploadDingtalkImage(account, image, data, authenticate).catch(error => {
+        if (message.kind === 'notice') throw new PermanentAttachmentError('The notice image could not be uploaded')
+        throw error
+      })
       const alt = image.name.replace(/[\[\]()\\\p{Cc}\p{Cf}]/gu, ' ').trim() || '图片'
       text += `\n\n![${alt}](${mediaId})`
     }

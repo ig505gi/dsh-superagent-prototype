@@ -353,7 +353,7 @@ it('collects both roles\' tools, prompts, skills and inputs', () => {
   expect([...toolsOf('worker').keys()].sort()).toEqual(['orchestrator_ack', 'orchestrator_read', 'orchestrator_report',
     'orchestrator_thread_follow',
     'orchestrator_thread_unrelated', 'orchestrator_trigger_handback'])
-  expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']))
+  expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply', 'orchestrator_deploy_decide']))
   // The one routing tool takes the place of four.
   for (const name of ['orchestrator_ticket_accept', 'orchestrator_ticket_attach', 'orchestrator_ticket_stop', 'orchestrator_trigger_ignore']) {
     expect(toolsOf('orchestrator').has(name)).toBe(false)
@@ -373,6 +373,9 @@ it('advertises report screenshots and scoped attachment reads, with outbound att
   const schemas = (tool: Tool) => tool.parameters as { properties: Record<string, unknown> }
   expect(schemas(main.get('orchestrator_reply')!).properties).toHaveProperty('attachment_ids')
   expect(schemas(worker.get('orchestrator_report')!).properties).toHaveProperty('screenshots')
+  expect(schemas(worker.get('orchestrator_report')!).properties).toHaveProperty('after_screenshot')
+  expect(schemas(main.get('orchestrator_deploy_decide')!).properties).toMatchObject({ action: { enum: ['deploy', 'manual'] } })
+  expect(worker.has('orchestrator_deploy_decide')).toBe(false)
   expect(worker.has('orchestrator_reply')).toBe(false)
   for (const role of [main, worker]) expect(JSON.stringify(role.get('orchestrator_read')!.parameters)).toContain('ticket/<id>/attachment/<id>')
   const gitlab = promptParts(host.runtime.prompts.current().config, 'worker', undefined, undefined, 'gitlab').map(part => part.text).join('\n')
@@ -402,6 +405,11 @@ it('requires concise Chinese DingTalk delivery, report screenshots and Chinese M
     expect(communication).toContain('Never disclose private DingTalk content, including group images, or credentials in GitLab.')
     expect(communication).toContain('MR titles and full descriptions must be in Chinese when created or updated')
     const delivery = section('delivery')
+    expect(delivery).toContain('after_screenshot')
+    expect(delivery).toContain('DSH_SUPERAGENT_GITLAB_AUTO_MERGE is true')
+    expect(replies).toContain('DSH_SUPERAGENT_GITLAB_QUIET_UNTIL_DEPLOYED is true')
+    expect(replies).toContain('without MR or pipeline links or a premature deployment claim')
+    if (role === 'orchestrator') expect(replies).toContain('On deploy_gate, call orchestrator_deploy_decide')
     expect(delivery).toContain('its title and entire description must be in Chinese, including section headings, change summaries, verification, risks and screenshot notes')
     expect(delivery).toContain('Code identifiers, commands, file paths, URLs and proper nouns may stay as written.')
     if (role === 'worker') expect(section('runtime/worker')).toContain('MR titles and full descriptions must be in Chinese when created or updated')
@@ -435,6 +443,7 @@ it.each(['orchestrator', 'worker'] as const)('keeps the %s within its character 
   const prompt = Math.max(...ids.map(id => builtIn(host.sections.get(id)!({})).length))
   const definitions = [...toolsOf(role).values()].map(({ name, description, parameters }) => ({ name, description, parameters }))
   const tools = JSON.stringify(definitions).length
+  if (process.env.MODEL_SURFACE_BUDGET_DIR) writeFileSync(join(process.env.MODEL_SURFACE_BUDGET_DIR, `${role}.txt`), `prompt=${prompt} tools=${tools} total=${prompt + tools}\n`)
   expect(prompt + tools, `${prompt} characters of prompt and ${tools} of tools`).toBeLessThanOrEqual(BUDGET[role])
 })
 

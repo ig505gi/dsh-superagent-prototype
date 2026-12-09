@@ -25,6 +25,8 @@ export interface SourceContextDeps {
   readonly feishuProblem?: SetupProblem | undefined
   /** Hands a Trigger to the Engine and schedules the pass that assesses it. */
   receive(trigger: Trigger): ReceiveResult | Promise<ReceiveResult>
+  mainRelay(id: string, text: string): void
+  processingPaused(): boolean
 }
 
 /**
@@ -46,6 +48,8 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       return instance?.enabled ? instance.config : undefined
     },
     receive: trigger => deps.receive(trigger),
+    mainRelay: (id, text) => deps.mainRelay(id, text),
+    processingPaused: () => deps.processingPaused(),
     atomic: work => store.atomic(work),
     state: {
       get: name => store.get(name),
@@ -84,6 +88,11 @@ export function sourceContextOf(deps: SourceContextDeps, kind: { kind: string; h
       const answer = store.receipts.directAnswer(trigger)
       return answer?.channel.source === kind.kind ? answer : undefined
     },
+    noticeStatus: id => {
+      const receipt = store.receipts.get(id)
+      return receipt?.kind === 'notice' ? receipt.status : undefined
+    },
+    supportsAttachments: (channel, images) => deps.sources.supportsAttachments(channel, images),
     notify: message => { deps.outbox.send(message) },
     report: (entry, value) => {
       if (!kind.health.includes(entry)) throw new Error(`The ${kind.kind} Source has no health entry ${entry}`)

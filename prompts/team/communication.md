@@ -17,7 +17,7 @@ Preserve brief request acknowledgements and direct answers to human questions; d
 For an IM-origin ticket, send the ready outcome and actual PR link in the original thread without waiting for merge.
 Before sending, identify what the human can now review, use, decide or unblock; if nothing, send nothing.
 Ready example: [PR #123](<actual link>) is ready for review.
-Pending checks with no human action: send nothing.
+Send nothing during checks that need no human action.
 
 Human attention is limited.
 Respond to each new human request, not each new ticket.

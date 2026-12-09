@@ -153,7 +153,10 @@ export class Runtime implements SourceHost {
             const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
             const deployment = setup.deployment
             const notices = deployment.forge.kind === 'gitlab'
-              ? mrEndNotices(ended, request, deployment.forge.host, deployment.repository)
+              ? mrEndNotices(ended, request, deployment.forge.host, deployment.repository, iid => {
+                const pending = store.get(KV.gitlab.pendingDeploy(iid))
+                return pending?.ticketId === ended.id && pending.quietUntilDeployed
+              })
               : pullEndNotices(ended, request, deployment.repository)
             for (const message of notices) outbox.send(message)
           }
@@ -164,6 +167,7 @@ export class Runtime implements SourceHost {
       const passes = this.passes = new Passes({ engine: { receive: trigger => engine.receive(trigger), evaluateDue }, effects,
         health: this.runtimeHealth, lifetime: this.lifetime, configured: () => this.processingStarted, closing: () => this.closing() })
       this.sourceDeps = { store, engine, outbox, commands, sources, attachments, get ready() { return runtime.ready },
+        mainRelay: (id, text) => sessions.relay(id, text), processingPaused: () => this.paused(),
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, attachments,

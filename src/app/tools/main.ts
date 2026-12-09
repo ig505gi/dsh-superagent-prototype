@@ -2,9 +2,11 @@
 import type { Context } from '../../runtime/context.ts'
 import type { Agent } from '../../runtime/types.ts'
 import { z } from 'zod'
-import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
+import { UserError, followupOwners, key, reached, reasonText, type Decision, type DecisionKind, type EngineForMainSession, type EngineForPeople }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
+import { KV } from '../../kv.ts'
+import { validateDeploySummary } from '../../sources/gitlab-deploy.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
@@ -20,7 +22,7 @@ const RoutingNoteSchema = z.string().trim()
 export interface MainToolsHost {
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople
-  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings'>
+  readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings' | 'get' | 'set'>
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry'>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
@@ -151,6 +153,23 @@ function routeTool(host: MainToolsHost): Tool {
     },
   })
 }
+/** A quiet ticket's automatic completion (or handoff) belongs to the host's deployment record. */
+function quietGitlabResult(host: MainToolsHost, ticketId?: string, triggerId?: string): boolean {
+  const { store } = host
+  const trigger = triggerId ? store.triggers.get(triggerId) : undefined
+  const ticket = ticketId ? store.tickets.get(ticketId) : trigger ? store.tickets.list().find(item => reached(item, trigger, store.threads.get)) : undefined
+  const source = store.settings().sources.gitlab
+  const quiet = source?.enabled && source.config.autoDeploy === true && source.config.quietUntilDeployed !== false
+  const branch = source?.config.deployBranch ?? 'main'
+  return ticket?.follows?.some(follow => {
+    const iid = /^gitlab:mr:([1-9]\d*)$/.exec(follow.thread)?.[1]
+    if (!iid || !follow.own) return false
+    const pending = store.get(KV.gitlab.pendingDeploy(Number(iid)))
+    return pending?.ticketId === ticket.id && pending.quietUntilDeployed
+      || !follow.closed && quiet === true && store.threads.get(follow.thread)?.meta.targetBranch === branch
+  }) ?? false
+}
+
 /** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
 export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
@@ -158,6 +177,33 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
       false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
     routeTool(host),
+    tool({
+      name: 'orchestrator_deploy_decide',
+      description: 'Decide a deploy_gate once for its exact MR and SHA. Deploy needs a short, single-line Chinese summary without URLs; the host sends the notice.',
+      schema: z.object({
+        mr_iid: z.number().int().positive(), sha: z.string().min(7), action: z.enum(['deploy', 'manual']),
+        summary: z.string().optional(), reason: z.string().optional(),
+      }).strict(),
+      execute: async args => host.store.atomic(() => {
+        const name = KV.gitlab.pendingDeploy(args.mr_iid), record = host.store.get(name)
+        if (!record || record.mrIid !== args.mr_iid || record.state !== 'awaiting_decision' || record.mergeCommitSha !== args.sha) {
+          return { status: 'refused', reason: 'No awaiting deployment decision for this MR and SHA' }
+        }
+        if (record.decision) return record.decision === args.action ? { status: 'reused' }
+          : { status: 'refused', reason: 'The decision was already recorded' }
+        if (!record.deadlineAt || !(Date.now() < Date.parse(record.deadlineAt))) {
+          return { status: 'refused', reason: 'The deployment decision deadline expired' }
+        }
+        let summary: string | undefined
+        if (args.action === 'deploy') {
+          try { summary = validateDeploySummary(args.mr_iid, args.summary) }
+          catch (error) { return { status: 'refused', reason: error instanceof Error ? error.message : String(error) } }
+        }
+        host.store.set(name, { ...record, decision: args.action, decisionSummary: summary, decisionReason: args.reason,
+          stateStartedAt: record.stateStartedAt ?? record.updatedAt, updatedAt: new Date().toISOString() })
+        return { status: 'recorded' }
+      }),
+    }),
     tool({
       name: 'orchestrator_ticket_retry',
       description: 'Start a new assignment on an explicit human request to retry a ticket whose worker reported failed or blocked, or whose input was not delivered; the stalled one ends.',
@@ -233,6 +279,9 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         attachment_ids: z.array(z.string()).optional().describe('Up to 6 image IDs from this ticket report or the original human message being answered; DingTalk supports PNG, JPEG and GIF.'),
       }).strict(),
       execute: async args => {
+        if (args.purpose === 'result' && quietGitlabResult(host, args.ticket_id, args.trigger_id)) {
+          return { status: 'refused', reason: 'The host owns this ticket’s final deployment notice; wait for its outcome.' }
+        }
         const reply = host.engine.reply({ purpose: args.purpose, text: args.text, ...(args.trigger_id ? { triggerId: args.trigger_id } : {}),
           ...(args.ticket_id ? { ticketId: args.ticket_id } : {}), ...(args.human_action ? { question: args.human_action } : {}),
           ...(args.attachment_ids ? { attachmentIds: args.attachment_ids } : {}) })

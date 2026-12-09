@@ -23,12 +23,14 @@ it('creates one visible fixed agent, launches the selected Profile and exposes o
   expect(f.daemon.creates[0]).not.toHaveProperty('modeId')
   expect(f.adapter.link(owner)).toEqual({ serverId: 'srv_test', agentId: binding.agentId })
   const tools = await (await f.rpc(owner, 'tools', {})).json() as { tools: { name: string }[] }
-  expect(tools.tools.filter(tool => tool.name.startsWith('orchestrator_'))).toHaveLength(14)
+  expect(tools.tools.filter(tool => tool.name.startsWith('orchestrator_'))).toHaveLength(15)
+  expect(tools.tools.some(tool => tool.name === 'orchestrator_deploy_decide')).toBe(true)
   expect(tools.tools.some(tool => tool.name === 'superagent_subagent')).toBe(false)
   for (const name of ['bash', 'subagent', 'codemode', 'tool_search', 'powershell', 'write', 'made_up_tool']) {
     expect(await f.adapter.authorize(binding, name, {}), name).toBeTruthy()
   }
   expect(await f.adapter.authorize(binding, 'orchestrator_read', {})).toBeUndefined()
+  expect(await f.adapter.authorize(binding, 'orchestrator_deploy_decide', {})).toBeUndefined()
   expect(f.daemon.creates[0]?.systemPrompt).toContain('superagent-tool call orchestrator_read --stdin')
   expect(f.daemon.creates[0]?.systemPrompt).toContain('orchestrator_eval_decide')
   expect(f.daemon.creates[0]?.systemPrompt).toContain('## Policy')
@@ -231,6 +233,7 @@ it('binds worker tools to server identity and rejects ended and old assignment g
   const f = await open(), { ticket, owner } = await f.acceptedTicket(), worker = f.adapter.binding(owner)
   const call = await f.sync(owner), tools = await (await f.rpc(owner, 'tools', {})).json() as { tools: { name: string }[] }
   expect(tools.tools.filter(tool => tool.name.startsWith('orchestrator_'))).toHaveLength(6)
+  expect(tools.tools.some(tool => tool.name === 'orchestrator_deploy_decide')).toBe(false)
   expect(await f.adapter.authorize(worker, 'orchestrator_route', { role: 'orchestrator', ticket_id: 'forged' })).toBeTruthy()
   const execution = await f.rpc(owner, 'tool', { name: 'orchestrator_route', args: { role: 'orchestrator', ticket_id: 'forged' } })
   expect(await execution.json()).toHaveProperty('isError', true)
