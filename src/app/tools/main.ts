@@ -179,7 +179,7 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
     routeTool(host),
     tool({
       name: 'orchestrator_deploy_decide',
-      description: 'Decide a deploy_gate once for its exact MR and SHA. Deploy needs a short, single-line Chinese summary without URLs; the host sends the notice.',
+      description: 'Decide a deploy_gate once for its exact MR and SHA. Deploy needs a short, colloquial Chinese summary: what changed, one line, no links or 修改完毕/部署成功. The host sends the notice.',
       schema: z.object({
         mr_iid: z.number().int().positive(), sha: z.string().min(7), action: z.enum(['deploy', 'manual']),
         summary: z.string().optional(), reason: z.string().optional(),

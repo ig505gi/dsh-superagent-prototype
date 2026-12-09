@@ -7,7 +7,7 @@ import { SETUP_FIELDS } from '../src/deployment.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { KV, type PendingDeploy } from '../src/kv.ts'
 import { dingtalkKind, dingtalkTrigger } from '../src/sources/dingtalk.ts'
-import { deliverySettings, pipelineForCommit, pipelineJobs, pollPendingDeploys } from '../src/sources/gitlab-deploy.ts'
+import { deliverySettings, deploySuccessText, pipelineForCommit, pipelineJobs, pollPendingDeploys } from '../src/sources/gitlab-deploy.ts'
 import { apply as applyGitlab, gitlabKind, pollGitlab, pollMr, type GitlabConfig } from '../src/sources/gitlab.ts'
 import type { GitlabMr } from '../src/sources/gitlab-mr.ts'
 import type { SourceContext } from '../src/sources/host.ts'
@@ -194,6 +194,23 @@ it('defaults to both delivery switches off without changing setup-sensitive fiel
   expect(deliverySettings({ ...old, autoDeploy: true, quietUntilDeployed: false }).quietUntilDeployed).toBe(false)
 })
 
+it.each([
+  ['按钮文案已更新', '修改完毕（!72），按钮文案已更新，部署成功。'],
+  [' 按钮文案已更新。 ', '修改完毕（!72），按钮文案已更新，部署成功。'],
+  ['修改完毕，按钮文案已更新！', '修改完毕（!72），按钮文案已更新，部署成功。'],
+  ['改好了: 按钮文案已更新!.', '修改完毕（!72），按钮文案已更新，部署成功。'],
+  ['修改完毕', '修改完毕（!72），部署成功。'],
+  ['改好了。', '修改完毕（!72），部署成功。'],
+  ['修改完毕。按钮文案已更新。', '修改完毕（!72），按钮文案已更新，部署成功。'],
+  ['按钮文案已更新，', '修改完毕（!72），按钮文案已更新，部署成功。'],
+  ['部署成功。', '修改完毕（!72），部署成功。'],
+  ['改好了？', '修改完毕（!72），部署成功。'],
+  ['按钮文案已更新，已部署成功。', '修改完毕（!72），按钮文案已更新，部署成功。'],
+  ['', '修改完毕（!72），部署成功。'],
+])('formats the final success notice for summary %j', (summary, expected) => {
+  expect(deploySuccessText(72, summary)).toBe(expected)
+})
+
 it('finds the highest exact ref/SHA pipeline across pages, with a ten-page cap and no server-side filters', async () => {
   expect(await pipelineForCommit(ctx, sourceRef, SOURCE)).toEqual(pipeline(MR_PIPELINE, sourceRef, SOURCE))
   expect(api.reads('pipelines')).toHaveLength(2)
@@ -282,7 +299,7 @@ describe('automatic merge', () => {
     expect(record()?.state).toBe('reported')
     expect(api.calls.map(call => call.path)).toEqual([`jobs/${DEPLOY}`])
     expect(notices()).toEqual([expect.objectContaining({ id: finalId(), kind: 'notice', channel: trigger.channel,
-      text: `!${IID} 部署成功：按钮文案已更新。`, attachments: [after] })])
+      text: `修改完毕（!${IID}），按钮文案已更新，部署成功。`, attachments: [after] })])
     expect(notices()[0]).not.toHaveProperty('ticketId')
     expect(notices()[0]?.text).not.toMatch(/https?:\/\/|\r|\n|回复工单/)
     expect(h.runtime.store.receipts.get(finalId())).toMatchObject({ status: 'sent', attachments: [after] })
@@ -478,7 +495,7 @@ describe('automatic merge', () => {
     await pollOpen(); await pollOpen(); await h.runtime.idle()
     expect(record()).toMatchObject({ state: 'failed', terminalReason: expect.stringContaining(String(code)) })
     expect(api.writes()).toHaveLength(1)
-    expect(notices()).toEqual([expect.objectContaining({ id: finalId(SOURCE), text: expect.stringContaining('人工'), kind: 'notice' })])
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(SOURCE), text: expect.stringContaining('手动'), kind: 'notice' })])
     expect(notices()[0]).not.toHaveProperty('ticketId')
   })
   it('limits confirmed 409 retries to three attempts and does not retry a terminal record', async () => {
@@ -533,7 +550,7 @@ describe('automatic merge', () => {
     await poll(); await poll()
     expect(record()).toMatchObject({ state: 'failed', terminalReason: expect.stringContaining('timed out') })
     expect(api.writes()).toHaveLength(1)
-    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('人工') })])
+    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('手动') })])
   })
   it('leaves legacy MR completion notices intact when only auto-merge is enabled', async () => {
     config({ autoDeploy: false })
@@ -546,6 +563,57 @@ describe('automatic merge', () => {
 })
 
 describe('after merge', () => {
+  it('waits through pipeline #825 with created manual jobs until deployment becomes manual, then reports success with the after image', async () => {
+    const { ticket, trigger } = await merged({ image: true })
+    const after = latestAssignment(ticket)!.report!.afterAttachment!
+    const target = pipeline(825, BRANCH, MERGED, 'running')
+    const verifyRelease = job(98, 'verify_app_release', 'success', false)
+    const verifyDocs = job(99, 'verify_docs_main', 'running', false)
+    const verify = job(100, 'verify', 'running', false)
+    const rollback = job(102, 'rollback_test', 'created', true)
+    api.deploy.status = 'created'
+    const jobs = [verifyRelease, verifyDocs, verify, api.deploy, rollback]
+    api.lists.set('pipelines', [[target]])
+    api.lists.set(`pipelines/${target.id}/jobs`, [jobs])
+    api.lists.set(`repository/commits/${MERGED}/statuses`, [jobs.map(item => status(item.id, item.name, MERGED, BRANCH, item.allow_failure))])
+
+    const started = record()!.stateStartedAt
+    await pollPending()
+    expect(record()).toMatchObject({ state: 'awaiting_pipeline', stateStartedAt: started })
+    expect(notices()).toEqual([])
+    expect(gates()).toEqual([])
+    expect(api.writes()).toEqual([])
+
+    // All required jobs have finished, but GitLab has not yet made the manual jobs playable.
+    verifyDocs.status = verify.status = 'success'
+    target.status = 'success'
+    await pollPending()
+    expect(record()).toMatchObject({ state: 'awaiting_pipeline', stateStartedAt: started })
+    expect(notices()).toEqual([])
+    expect(gates()).toEqual([])
+    expect(api.writes()).toEqual([])
+
+    api.deploy.status = rollback.status = 'manual'
+    await pollPending()
+    expect(record()).toMatchObject({ state: 'awaiting_decision', pipelineId: target.id, deployJobId: DEPLOY })
+    expect(gates()).toEqual([expect.objectContaining({ mr_iid: IID, sha: MERGED, after_attachment_id: after.id })])
+    expect(notices()).toEqual([])
+    expect(api.writes()).toEqual([])
+
+    expect(await decide()).toEqual({ status: 'recorded' })
+    await pollPending()
+    expect(record()?.state).toBe('deploying')
+    expect(api.writes().map(call => call.path)).toEqual([`jobs/${DEPLOY}/play`])
+    expect(notices()).toEqual([])
+
+    api.deploy.status = 'success'
+    await pollPending(); await pollPending()
+    expect(record()?.state).toBe('reported')
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), kind: 'notice', channel: trigger.channel,
+      text: `修改完毕（!${IID}），按钮文案已更新，部署成功。`, attachments: [after] })])
+    expect(h.runtime.store.receipts.get(finalId())).toMatchObject({ status: 'sent', attachments: [after] })
+  })
+
   it('adopts a separately merged ticket before its end notice, even with automatic merge off', async () => {
     config({ autoMerge: false })
     const { ticket } = await merged()
@@ -595,7 +663,7 @@ describe('after merge', () => {
     expect(record()).toMatchObject({ state: 'failed', quietUntilDeployed: true })
     api.mr.state = 'closed'; await pollOpen(); await h.runtime.idle()
     expect(notices().map(message => message.text)).toEqual([
-      expect.stringContaining('自动合并未完成'), expect.stringContaining('已关闭，未合并'),
+      expect.stringContaining('自动合并没成功'), expect.stringContaining('已关闭，未合并'),
     ])
   })
   it.each(['initial HEAD check', 'HEAD after diff gate'] as const)('hands off on drift during %s', async stage => {
@@ -605,7 +673,7 @@ describe('after merge', () => {
     expect(record()?.state).toBe('manual')
     expect(gates()).toHaveLength(0)
     expect(api.writes()).toHaveLength(0)
-    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('人工') })])
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('手动') })])
   })
   it.each(['failed', 'canceled'])('locks a target pipeline in %s and notifies once', async failed => {
     await merged(); api.lists.set('pipelines', [[pipeline(MAIN_PIPELINE, BRANCH, MERGED, failed)]])
@@ -620,12 +688,25 @@ describe('after merge', () => {
     expect(record()?.state).toBe('failed')
     expect(notices()).toHaveLength(1)
   })
-  it.each(['pending', 'running', 'success'])('does not play a deploy job already in %s', async state => {
-    await merged(); api.deploy.status = state
+  it('hands off when verification is green and the deploy job is already running', async () => {
+    await merged(); api.mainJobs(); api.deploy.status = 'running'
     await pollPending()
-    expect(record()?.state).toBe('manual')
+    expect(record()).toMatchObject({ state: 'manual', terminalReason: 'The deploy job is no longer manual' })
+    expect(gates()).toHaveLength(0)
     expect(api.writes()).toEqual([])
-    expect(notices()).toHaveLength(1)
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: `!${IID} 测试部署有变动，麻烦手动确认一下。` })])
+  })
+  it.each(['pending', 'running', 'success', 'failed', 'canceled', 'skipped'])('hands off if a waiting deploy job goes from created to %s', async state => {
+    await merged(); api.mainJobs('running'); api.deploy.status = 'created'
+    await pollPending()
+    expect(record()?.state).toBe('awaiting_pipeline')
+    expect(notices()).toEqual([])
+    api.deploy.status = state
+    await pollPending(); await pollPending()
+    expect(record()).toMatchObject({ state: 'manual', terminalReason: 'The deploy job is no longer manual' })
+    expect(gates()).toHaveLength(0)
+    expect(api.writes()).toEqual([])
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: `!${IID} 测试部署有变动，麻烦手动确认一下。` })])
   })
   it('waits for every configured verification and all required jobs, ignoring truly optional failed jobs', async () => {
     config({ deployVerifyJobs: 'verify, verify_extra' })
@@ -675,7 +756,7 @@ describe('complete change gate', () => {
     expect(record()?.state).toBe('held')
     expect(gates()).toHaveLength(0)
     expect(api.writes()).toHaveLength(0)
-    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), kind: 'notice', text: expect.stringContaining('人工') })])
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), kind: 'notice', text: expect.stringContaining('手动') })])
     expect(notices()[0]).not.toHaveProperty('ticketId')
     expect(notices()[0]?.text).not.toMatch(/https?:\/\/|\r|\n/)
   })
@@ -711,7 +792,7 @@ describe('complete change gate', () => {
       expect(record()).toMatchObject({ state: 'held', terminalReason: expect.stringContaining('diff exceeds') })
       expect(gates()).toEqual([])
       expect(await decide()).toMatchObject({ status: 'refused' })
-      expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('人工') })])
+      expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('手动') })])
     }
     expect(api.writes()).toEqual([])
   })
@@ -748,7 +829,7 @@ describe('decision, play and report', () => {
       'HTTP://example.invalid', '已更新 ftp://example.invalid', '已更新 WWW.example.invalid', 'mailto:someone@example.invalid',
       '已更新 ssh://example.invalid', '更新 custom+scheme.1-test://example.invalid', '//example.invalid/guide', '查看 //example.invalid/guide',
       '查看（//example.invalid/guide）', '查看 [//example.invalid/guide]', '查看：//example.invalid/guide', '查看<//example.invalid/guide>',
-      '[查看](relative/path)', '[外层[内层]](relative/path)', 'word '.repeat(100)]) {
+      '[查看](relative/path)', '[外层[内层]](relative/path)', '修改完毕，https://example.invalid', '改好了，//example.invalid/guide', 'word '.repeat(100)]) {
       expect(await decide({ summary })).toMatchObject({ status: 'refused' })
     }
     expect(record()?.decision).toBeUndefined()
@@ -765,10 +846,10 @@ describe('decision, play and report', () => {
     expect(api.writes()).toHaveLength(0)
     expect(notices()).toHaveLength(1)
   })
-  it('detects a human triggering the selected job while the decision waits', async () => {
-    await gate(); await decide(); api.deploy.status = 'running'
+  it.each(['running', 'created'])('hands off when the selected job becomes %s while the decision waits', async state => {
+    await gate(); await decide(); api.deploy.status = state
     await pollPending()
-    expect(record()?.state).toBe('manual')
+    expect(record()).toMatchObject({ state: 'manual', terminalReason: 'The deploy job is no longer manual' })
     expect(api.writes()).toHaveLength(0)
     expect(notices()).toHaveLength(1)
   })
@@ -800,6 +881,7 @@ describe('decision, play and report', () => {
     ['another required job canceled', 'failed', () => { api.mainJobs('success', 'canceled') }],
     ['a missing named verification', 'manual', () => { api.lists.set(`pipelines/${MAIN_PIPELINE}/jobs`, [[job(99, 'other'), api.deploy]]) }],
     ['a new manual deploy retry', 'manual', () => { api.lists.get(`pipelines/${MAIN_PIPELINE}/jobs`)!.at(-1)!.push(job(DEPLOY + 1, 'deploy_test', 'manual')) }],
+    ['a deploy job back in created', 'manual', () => { api.lists.get(`pipelines/${MAIN_PIPELINE}/jobs`)!.at(-1)![0] = job(DEPLOY, 'deploy_test', 'created') }],
     ['a same-name status on another pipeline', 'failed', () => {
       api.mainJobs('success', 'failed')
       api.lists.set(`repository/commits/${MERGED}/statuses`, [[status(98, 'verify', MERGED, BRANCH, false), status(900, 'other', MERGED, BRANCH, true)]])
@@ -822,7 +904,7 @@ describe('decision, play and report', () => {
     expect(api.reads('pipelines').length).toBeGreaterThan(0)
     expect(record()?.state).toBe(state)
     expect(api.writes()).toEqual([])
-    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('人工') })])
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('手动') })])
   })
 
   it.each([
@@ -856,7 +938,7 @@ describe('decision, play and report', () => {
       await pollPending(); await pollPending()
       expect(record()).toMatchObject({ state: 'manual', terminalReason: expect.stringContaining('timed out') })
       expect(api.writes()).toEqual([])
-      expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('人工') })])
+      expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('手动') })])
     } else {
       api.lists.get('pipelines')![0]![0] = pipeline(MAIN_PIPELINE, BRANCH, MERGED)
       api.mainJobs()
@@ -893,7 +975,7 @@ describe('decision, play and report', () => {
     expect(record()?.state).toBe(state)
     if (state === 'held') expect(api.reads(`merge_requests/${IID}/changes`)).toHaveLength(1)
     expect(api.writes()).toEqual([])
-    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('人工') })])
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('手动') })])
   })
 
   it('holds an approved deployment if the fresh MR diff can no longer be verified', async () => {
@@ -901,7 +983,7 @@ describe('decision, play and report', () => {
     await pollPending(); await pollPending()
     expect(record()?.state).toBe('held')
     expect(api.writes()).toEqual([])
-    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('人工') })])
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('手动') })])
   })
 
   it.each([
@@ -921,7 +1003,7 @@ describe('decision, play and report', () => {
       expect(notices()).toEqual([])
     } else {
       expect(api.writes()).toEqual([])
-      expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('人工') })])
+      expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('手动') })])
     }
   })
 
@@ -941,7 +1023,7 @@ describe('decision, play and report', () => {
     await pollPending(); await pollPending()
     expect(record()?.state).toBe('manual')
     expect(api.writes()).toEqual([])
-    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('无法重新确认部署前的流水线和作业') })])
+    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('部署前没能重新确认流水线和部署任务') })])
   })
   it('records manual and timeout decisions as terminal handoffs without needing an API read', async () => {
     await gate(); setRecord({ deadlineAt: new Date(Date.now() - 1).toISOString() })
@@ -967,7 +1049,7 @@ describe('decision, play and report', () => {
     await pollPending(); await pollPending()
     expect(record()?.state).toBe('failed')
     expect(api.calls).toHaveLength(0)
-    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('测试部署失败') })])
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: expect.stringContaining('测试部署没成功') })])
   })
 
   it.each([400, 403, 404, 405, 409, 422])('ends a definitively refused HTTP %s play when the job is still manual', async code => {
@@ -984,7 +1066,7 @@ describe('decision, play and report', () => {
     api.onReadJob = undefined; api.deploy.status = 'success'; api.calls.length = 0
     await pollPending(); await pollPending()
     expect(api.calls).toEqual([])
-    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('自动触发部署被拒绝') })])
+    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('没能自动触发测试部署') })])
   })
 
   it.each(['running', 'success'])('does not claim a human deployment already %s when play gets a definite rejection', async state => {
@@ -996,7 +1078,7 @@ describe('decision, play and report', () => {
     api.deploy.status = 'success'; api.calls.length = 0
     await pollPending()
     expect(api.calls).toEqual([])
-    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('已有人工介入部署') })])
+    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('测试部署可能已经触发了') })])
   })
 
   it('ends a definite play refusal even when the follow-up job GET also fails', async () => {
@@ -1010,7 +1092,7 @@ describe('decision, play and report', () => {
     api.onReadJob = undefined; api.deploy.status = 'success'; api.calls.length = 0
     await pollPending()
     expect(api.calls).toEqual([])
-    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('自动触发部署被拒绝') })])
+    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('没能自动触发测试部署') })])
   })
 
   it('recovers a persisted HTTP refusal without claiming a human deployment or replaying the play', async () => {
@@ -1020,7 +1102,7 @@ describe('decision, play and report', () => {
     await pollPending(); await pollPending()
     expect(record()?.state).toBe('manual')
     expect(api.writes()).toEqual([])
-    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('已有人工介入部署') })])
+    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('测试部署可能已经触发了') })])
   })
   it('does not replay a play intent left by an uncertain response or crash', async () => {
     await gate(); await decide()
@@ -1041,7 +1123,16 @@ describe('decision, play and report', () => {
     api.deploy.status = 'success'; await pollPending(); await pollPending()
     expect(record()?.state).toBe('reported')
     expect(api.writes()).toHaveLength(1)
-    expect(notices()).toEqual([expect.objectContaining({ text: `!${IID} 部署成功：按钮文案已更新。` })])
+    expect(notices()).toEqual([expect.objectContaining({ text: `修改完毕（!${IID}），按钮文案已更新，部署成功。` })])
+  })
+  it.each([undefined, '', '修改完毕，https://example.invalid'])('reports a minimal success notice for a missing or invalid saved summary (%j)', async decisionSummary => {
+    await played({ image: true })
+    const after = record()!.afterAttachment!
+    setRecord({ decisionSummary })
+    api.deploy.status = 'success'
+    await pollPending(); await pollPending()
+    expect(record()?.state).toBe('reported')
+    expect(notices()).toEqual([expect.objectContaining({ id: finalId(), text: `修改完毕（!${IID}），部署成功。`, attachments: [after] })])
   })
   it.each(['unmarked', 'missing', 'unsupported MIME', 'text-only', 'upload error'] as const)('delivers success as plain text for %s after evidence', async missing => {
     await played({ image: true, markAfter: missing !== 'unmarked' })
@@ -1055,7 +1146,7 @@ describe('decision, play and report', () => {
     await pollPending(); await pollPending()
     const receipt = h.runtime.store.receipts.get(finalId())
     expect(record()?.state).toBe('reported')
-    expect(receipt).toMatchObject({ status: 'sent', kind: 'notice', text: `!${IID} 部署成功：按钮文案已更新。` })
+    expect(receipt).toMatchObject({ status: 'sent', kind: 'notice', text: `修改完毕（!${IID}），按钮文案已更新，部署成功。` })
     expect(receipt?.attachments).toBeUndefined()
     expect(notices().at(-1)?.attachments).toBeUndefined()
     expect(notices().at(-1)).not.toHaveProperty('ticketId')
@@ -1080,11 +1171,12 @@ describe('decision, play and report', () => {
 })
 
 describe('bounded delivery monitoring', () => {
-  it.each(['missing pipeline', 'waiting verification'] as const)('times out awaiting_pipeline with a %s and reminds the original group once', async problem => {
+  it.each(['missing pipeline', 'waiting verification', 'deploy stuck in created'] as const)('times out awaiting_pipeline with a %s and reminds the original group once', async problem => {
     config({ deployWaitSeconds: 2 })
     await merged()
     if (problem === 'missing pipeline') api.lists.set('pipelines', [[]])
-    else api.mainJobs('running')
+    else if (problem === 'waiting verification') api.mainJobs('running')
+    else api.deploy.status = 'created'
     await pollPending()
     expect(record()?.state).toBe('awaiting_pipeline')
     setRecord({ stateStartedAt: new Date(Date.now() - 3000).toISOString(), updatedAt: new Date().toISOString() })
@@ -1092,7 +1184,7 @@ describe('bounded delivery monitoring', () => {
     expect(record()).toMatchObject({ state: 'manual', terminalReason: expect.stringContaining('timed out') })
     expect(gates()).toHaveLength(0)
     expect(api.writes()).toEqual([])
-    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('等待合并后的流水线超时') })])
+    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('合并后一直没等到测试部署') })])
   })
 
   it('times out a running deployment using the phase start, even after recent polls', async () => {
@@ -1103,7 +1195,7 @@ describe('bounded delivery monitoring', () => {
     api.deploy.status = 'success'; api.calls.length = 0
     await pollPending()
     expect(api.calls).toEqual([])
-    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('等待测试部署结果超时') })])
+    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('等了很久还没拿到部署结果') })])
   })
 
   it('applies the waiting limit to an older persisted record without stateStartedAt', async () => {
@@ -1137,7 +1229,7 @@ describe('bounded delivery monitoring', () => {
     await expect(pollPendingDeploys(h.runtime.context(gitlabKind))).rejects.toThrow('Cannot advance GitLab delivery')
     await pollPending(); await pollPending()
     expect(record()).toMatchObject({ state: 'manual', terminalReason: 'Consecutive GitLab delivery API errors' })
-    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('连续无法确认 GitLab 自动部署状态') })])
+    expect(notices()).toEqual([expect.objectContaining({ text: expect.stringContaining('一直查不到 GitLab 的部署状态') })])
   })
 
   it('resets consecutive errors on a successful read and limits a persistent error by elapsed time', async () => {
@@ -1176,7 +1268,7 @@ describe('bounded delivery monitoring', () => {
     for (let iid = IID; iid <= IID + 5; iid++) expect(h.runtime.store.get(KV.gitlab.pendingDeploy(iid))?.state).toBe('manual')
     expect(h.runtime.store.get(KV.gitlab.pendingDeploy(IID + 6))?.state).toBe('reported')
     expect(notices()).toHaveLength(6)
-    expect(notices().every(notice => notice.text.includes('自动部署监控已停用，请人工确认部署'))).toBe(true)
+    expect(notices().every(notice => notice.text.includes('自动部署监控关了，麻烦手动确认一下'))).toBe(true)
   })
 
   it.each([true, false])('settles records in the source settings save with quietUntilDeployed %s, even if reenabled before the next poll', async quietUntilDeployed => {
@@ -1188,11 +1280,11 @@ describe('bounded delivery monitoring', () => {
     api.calls.length = 0
     await save(false)
     expect(record()?.state).toBe('manual')
-    expect(h.runtime.store.receipts.get(finalId())?.text).toContain('自动部署监控已停用')
+    expect(h.runtime.store.receipts.get(finalId())?.text).toContain('自动部署监控关了')
     await save(true)
     await pollPending(); await pollPending()
     expect(api.calls).toEqual([])
-    expect(notices()).toEqual([...previousNotices, expect.objectContaining({ id: finalId(), text: expect.stringContaining('自动部署监控已停用') })])
+    expect(notices()).toEqual([...previousNotices, expect.objectContaining({ id: finalId(), text: expect.stringContaining('自动部署监控关了') })])
   })
 
   it.each([true, false])('settles reporting as reported on source disable when success was sent (quietUntilDeployed %s)', async quietUntilDeployed => {
@@ -1238,7 +1330,7 @@ describe('bounded delivery monitoring', () => {
     await pollGitlab(ctx)
     expect(record()?.state).toBe('manual')
     const stopId = key('gitlab-deploy-monitor-stopped', finalId())
-    expect(h.runtime.store.receipts.get(stopId)).toMatchObject({ status: 'pending', text: expect.stringContaining('自动部署监控已停用') })
+    expect(h.runtime.store.receipts.get(stopId)).toMatchObject({ status: 'pending', text: expect.stringContaining('自动部署监控关了') })
     await h.runtime.settings.pause(false, 'panel'); await h.runtime.pump(); await h.runtime.idle()
     expect(notices().filter(notice => notice.id === stopId)).toHaveLength(1)
   })

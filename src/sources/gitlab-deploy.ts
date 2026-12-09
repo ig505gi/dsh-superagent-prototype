@@ -190,7 +190,13 @@ function advance(ctx: SourceContext, before: PendingDeploy, patch: Partial<Pendi
   })
 }
 const finalId = (record: PendingDeploy) => key('gitlab-deploy-final', String(record.mrIid), record.mergeCommitSha ?? record.sourceHeadSha)
-export const deploySuccessText = (iid: number, summary: string) => `!${iid} 部署成功：${summary}`
+export function deploySuccessText(iid: number, summary: string): string {
+  const clean = summary.trim()
+    .replace(/^(?:(?:修改完毕|改好了)[，,。！!？?：:；;、.\s]*)+/, '')
+    .replace(/(?:[，,。！!？?：:；;、.\s]*(?:已?部署成功)?)+$/, '')
+    .replace(/^[，,。！!？?：:；;、.\s]+|[，,。！!？?：:；;、.\s]+$/g, '')
+  return /\p{L}/u.test(clean) ? `修改完毕（!${iid}），${clean}，部署成功。` : `修改完毕（!${iid}），部署成功。`
+}
 export function validateDeploySummary(iid: number, value: string | undefined): string {
   const summary = value?.trim() ?? ''
   if (!/\p{L}/u.test(summary) || /[\r\n\v\f\u0085\u2028\u2029]/.test(value ?? '')
@@ -204,12 +210,12 @@ function terminal(ctx: SourceContext, before: PendingDeploy, state: 'held' | 'ma
     if (record.channel) ctx.notify({ id, channel: record.channel, kind: 'notice', text: `!${record.mrIid} ${notice}` })
   })
 }
-const mergeFailed = (ctx: SourceContext, record: PendingDeploy, reason: string) => terminal(ctx, record, 'failed', reason, '自动合并未完成，请人工检查并接手。')
-const drifted = (ctx: SourceContext, record: PendingDeploy) => terminal(ctx, record, 'manual', 'Target branch HEAD changed', '目标分支已出现新提交，请人工确认测试部署。')
-const jobTaken = (ctx: SourceContext, record: PendingDeploy) => terminal(ctx, record, 'manual', 'The deploy job is no longer manual', '测试部署作业状态已变化，请人工确认后续部署。')
-const deliveryDisabled = (ctx: SourceContext, record: PendingDeploy) => terminal(ctx, record, 'manual', 'Automatic delivery settings changed', '自动交付设置已变化，请人工接手。')
+const mergeFailed = (ctx: SourceContext, record: PendingDeploy, reason: string) => terminal(ctx, record, 'failed', reason, '自动合并没成功，麻烦手动处理一下。')
+const drifted = (ctx: SourceContext, record: PendingDeploy) => terminal(ctx, record, 'manual', 'Target branch HEAD changed', '目标分支状态有变化，麻烦手动确认后再部署。')
+const jobTaken = (ctx: SourceContext, record: PendingDeploy) => terminal(ctx, record, 'manual', 'The deploy job is no longer manual', '测试部署有变动，麻烦手动确认一下。')
+const deliveryDisabled = (ctx: SourceContext, record: PendingDeploy) => terminal(ctx, record, 'manual', 'Automatic delivery settings changed', '自动合并或部署的设置变了，麻烦手动处理一下。')
 const holdChanges = (ctx: SourceContext, record: PendingDeploy, reason: string) =>
-  terminal(ctx, record, 'held', reason, '已合并，改动超出自动部署范围或无法确认完整性，请人工确认后触发测试部署。')
+  terminal(ctx, record, 'held', reason, '已经合并了，这次改动需要手动确认后再部署。')
 
 /** A disabled Source must settle every active delivery, including records left after their ticket ended. */
 export function stopPendingDeploys(ctx: SourceContext): void {
@@ -219,7 +225,7 @@ export function stopPendingDeploys(ctx: SourceContext): void {
     const id = finalId(record), status = ctx.noticeStatus(id)
     if (record.state === 'reporting' && status === 'sent') { advance(ctx, record, { state: 'reported' }); continue }
     // A success notice may already be queued while the record is still reporting.
-    terminal(ctx, record, 'manual', 'GitLab deployment monitoring disabled', '自动部署监控已停用，请人工确认部署。',
+    terminal(ctx, record, 'manual', 'GitLab deployment monitoring disabled', '自动部署监控关了，麻烦手动确认一下。',
       status ? key('gitlab-deploy-monitor-stopped', id) : id)
   }
 }
@@ -238,7 +244,7 @@ export function observeDeliveryMr(ctx: SourceContext, mr: GitlabMr, settings: De
           state: 'awaiting_pipeline', stateStartedAt: at, updatedAt: at, apiErrorCount: undefined, apiErrorSince: undefined }
         ctx.state.set(KV.gitlab.pendingDeploy(mr.iid), record)
         if (!compatibleMr(mr, settings) || !record.sourceHeadSha || mr.sha && mr.sha !== record.sourceHeadSha) {
-          terminal(ctx, record, 'held', 'The merged MR does not match its authorized source head or target', '已合并，但无法确认自动部署条件，请人工接手。')
+          terminal(ctx, record, 'held', 'The merged MR does not match its authorized source head or target', '已经合并了，但还不能确认能否自动部署，麻烦手动处理一下。')
         }
       } else if (before) {
         // Auto-merge alone retains the ordinary MR completion notice and needs no deploy record.
@@ -348,8 +354,8 @@ export async function maybeAutoMerge(ctx: SourceContext, mr: GitlabMr, settings:
 function deliveryTimedOut(ctx: SourceContext, record: PendingDeploy, settings: DeliverySettings): boolean {
   if (record.state !== 'awaiting_pipeline' && record.state !== 'awaiting_decision' && record.state !== 'deploying') return false
   if (Date.now() - Date.parse(record.stateStartedAt ?? record.updatedAt) < settings.deployWaitSeconds * 1000) return false
-  const notice = record.state === 'awaiting_pipeline' ? '等待合并后的流水线超时，请人工确认部署。'
-    : record.state === 'deploying' ? '等待测试部署结果超时，请人工确认部署。' : '自动部署等待超时，请人工确认部署。'
+  const notice = record.state === 'awaiting_pipeline' ? '合并后一直没等到测试部署，麻烦手动确认一下。'
+    : record.state === 'deploying' ? '等了很久还没拿到部署结果，麻烦手动确认一下。' : '自动部署等太久了，麻烦手动确认一下。'
   terminal(ctx, record, 'manual', `${record.state} timed out`, notice)
   return true
 }
@@ -359,7 +365,7 @@ async function awaitingPipeline(ctx: SourceContext, before: PendingDeploy, setti
   if (!record.mergeCommitSha) {
     const mr = await readMr(ctx, record.mrIid, signal)
     if (mr.state !== 'merged' || !mr.merge_commit_sha || !compatibleMr(mr, settings) || mr.sha && mr.sha !== record.sourceHeadSha) {
-      terminal(ctx, record, 'held', 'Cannot confirm the merge commit', '无法确认合并提交，请人工检查测试部署。'); return
+      terminal(ctx, record, 'held', 'Cannot confirm the merge commit', '合并的是哪个版本还没确认，麻烦手动检查一下。'); return
     }
     const updated = advance(ctx, record, { mergeCommitSha: mr.merge_commit_sha })
     if (!updated) return
@@ -369,11 +375,12 @@ async function awaitingPipeline(ctx: SourceContext, before: PendingDeploy, setti
   if (await branchHead(ctx, record.targetBranch, signal) !== sha) { drifted(ctx, record); return }
   const pipeline = await pipelineForCommit(ctx, record.targetBranch, sha, signal)
   if (!pipeline) return
-  if (failed(pipeline.status)) { terminal(ctx, record, 'failed', 'The target pipeline failed or was canceled', '合并后的流水线失败，请人工检查并接手。'); return }
+  if (failed(pipeline.status)) { terminal(ctx, record, 'failed', 'The target pipeline failed or was canceled', '合并后的流水线没跑通，麻烦手动处理一下。'); return }
   const { deploy, required, green } = deploymentJobs(await pipelineJobs(ctx, pipeline, signal), settings)
-  if (required.some(job => failed(job.status))) { terminal(ctx, record, 'failed', 'A required verification job failed or was canceled', '合并后的必需验证失败，请人工检查并接手。'); return }
-  if (deploy && deploy.status !== 'manual') { jobTaken(ctx, record); return }
-  if (!deploy || !green) return
+  if (required.some(job => failed(job.status))) { terminal(ctx, record, 'failed', 'A required verification job failed or was canceled', '合并后的验证没跑通，麻烦手动处理一下。'); return }
+  // GitLab can leave a manual job in created briefly even after all preceding jobs turn green.
+  if (deploy && deploy.status !== 'manual' && deploy.status !== 'created') { jobTaken(ctx, record); return }
+  if (!deploy || deploy.status !== 'manual' || !green) return
   const gate = await checkDeployChanges(ctx, record, settings, signal)
   if ('reason' in gate) { holdChanges(ctx, record, gate.reason); return }
   if (await branchHead(ctx, record.targetBranch, signal) !== sha) { drifted(ctx, record); return }
@@ -382,7 +389,7 @@ async function awaitingPipeline(ctx: SourceContext, before: PendingDeploy, setti
     mr_iid: record.mrIid, sha, files: gate.files, file_count: gate.files.length, additions: gate.additions, deletions: gate.deletions,
     diff_summary: gate.diffSummary, diff_truncated: false,
     ...(record.afterAttachment ? { after_attachment_id: record.afterAttachment.id } : {}),
-    instruction: 'Judge the change in scope and risk; use orchestrator_deploy_decide with this MR and SHA. Deploy only a small, safe change with a short Chinese summary and no links; choose manual if uncertain. The host sends the final notice.' }
+    instruction: 'Judge the change in scope and risk; use orchestrator_deploy_decide with this MR and SHA. Deploy only a small, safe change. Write a short, colloquial Chinese summary: what changed, one line, no links or 修改完毕/部署成功. Choose manual if uncertain. The host sends the final notice.' }
   advance(ctx, record, { state: 'awaiting_decision', pipelineId: pipeline.id, deployJobId: deploy.id,
     gateJobs: { deployJob: settings.deployJob, deployVerifyJobs: settings.deployVerifyJobs },
     deadlineAt: new Date(Math.min(Date.now() + settings.deployDecisionSeconds * 1000, 8.64e15)).toISOString() },
@@ -405,10 +412,10 @@ async function stillManual(ctx: SourceContext, record: PendingDeploy, settings: 
 }
 function decisionFinished(ctx: SourceContext, record: PendingDeploy): boolean {
   if (record.decision === 'manual') {
-    terminal(ctx, record, 'manual', 'Main Session requested manual delivery', '已合并，请人工确认后触发测试部署。'); return true
+    terminal(ctx, record, 'manual', 'Main Session requested manual delivery', '已经合并了，麻烦确认一下，再手动部署。'); return true
   }
   if (!record.decision && (!record.deadlineAt || !(Date.now() < Date.parse(record.deadlineAt)))) {
-    terminal(ctx, record, 'manual', 'Deployment decision timed out', '自动部署裁决超时，请人工确认并接手。'); return true
+    terminal(ctx, record, 'manual', 'Deployment decision timed out', '等了很久还没确认能否部署，麻烦手动处理一下。'); return true
   }
   return false
 }
@@ -418,21 +425,21 @@ async function verifiedBeforePlay(ctx: SourceContext, record: PendingDeploy, set
   const verify = async () => {
     const pipeline = await pipelineForCommit(ctx, record.targetBranch, record.mergeCommitSha!, signal)
     if (!pipeline || pipeline.id !== record.pipelineId) {
-      terminal(ctx, record, 'manual', 'The selected target pipeline was replaced or is missing', '合并后的流水线已变化，请人工确认部署。')
+      terminal(ctx, record, 'manual', 'The selected target pipeline was replaced or is missing', '合并后的流水线有变动，麻烦手动确认一下。')
       return false
     }
     if (failed(pipeline.status)) {
-      terminal(ctx, record, 'failed', 'The target pipeline failed or was canceled', '合并后的流水线失败，请人工检查并接手。')
+      terminal(ctx, record, 'failed', 'The target pipeline failed or was canceled', '合并后的流水线没跑通，麻烦手动处理一下。')
       return false
     }
     const { deploy, required, green } = deploymentJobs(await pipelineJobs(ctx, pipeline, signal), settings)
     if (required.some(job => failed(job.status))) {
-      terminal(ctx, record, 'failed', 'A required verification job failed or was canceled', '合并后的必需验证失败，请人工检查并接手。'); return false
+      terminal(ctx, record, 'failed', 'A required verification job failed or was canceled', '合并后的验证没跑通，麻烦手动处理一下。'); return false
     }
     if (!deploy || deploy.id !== record.deployJobId || deploy.status !== 'manual') { jobTaken(ctx, record); return false }
     if (required.some(job => job.status === 'pending' || job.status === 'running')) return false
     if (!green) {
-      terminal(ctx, record, 'manual', 'Required verification is no longer confirmed green', '合并后的必需验证尚未全部通过，请人工确认部署。'); return false
+      terminal(ctx, record, 'manual', 'Required verification is no longer confirmed green', '验证还没全部通过，麻烦手动确认后再部署。'); return false
     }
     return true
   }
@@ -443,9 +450,9 @@ async function verifiedBeforePlay(ctx: SourceContext, record: PendingDeploy, set
 async function rejectedPlay(ctx: SourceContext, record: PendingDeploy, signal?: AbortSignal): Promise<void> {
   const job = record.deployJobId ? await readJob(ctx, record.deployJobId, signal).catch(() => undefined) : undefined
   if (job && job.id === record.deployJobId && job.status !== 'manual') {
-    terminal(ctx, record, 'manual', `GitLab refused play (HTTP ${record.playRejectionCode}); the job is no longer manual`, '已有人工介入部署，请人工确认部署。')
+    terminal(ctx, record, 'manual', `GitLab refused play (HTTP ${record.playRejectionCode}); the job is no longer manual`, '测试部署可能已经触发了，麻烦手动确认一下。')
   } else {
-    terminal(ctx, record, 'failed', `GitLab refused play (HTTP ${record.playRejectionCode})`, '自动触发部署被拒绝，请人工检查并接手。')
+    terminal(ctx, record, 'failed', `GitLab refused play (HTTP ${record.playRejectionCode})`, '没能自动触发测试部署，麻烦手动处理一下。')
   }
 }
 
@@ -479,7 +486,7 @@ async function awaitingDecision(ctx: SourceContext, before: PendingDeploy, setti
     if (signal?.aborted || error instanceof Error && error.name === 'AbortError') throw error
     const current = recordFor(ctx, before.mrIid)
     if (current?.state !== 'awaiting_decision' || current.mergeCommitSha !== before.mergeCommitSha || current.decision !== 'deploy') throw error
-    terminal(ctx, current, 'manual', 'Cannot revalidate the target pipeline and deploy job', '无法重新确认部署前的流水线和作业，请人工接手。'); return
+    terminal(ctx, current, 'manual', 'Cannot revalidate the target pipeline and deploy job', '部署前没能重新确认流水线和部署任务，麻烦手动处理一下。'); return
   }
   signal?.throwIfAborted()
   const deploying = advance(ctx, record, { state: 'deploying' })
@@ -513,7 +520,7 @@ function reporting(ctx: SourceContext, record: PendingDeploy): void {
     if (!record.channel || status === 'dropped') { advance(ctx, record, { state: 'failed', terminalReason: 'Deployment succeeded but its originating channel is unavailable' }); return }
     if (status === 'pending') return
     let summary: string
-    try { summary = validateDeploySummary(record.mrIid, record.decisionSummary) } catch { summary = '测试环境已更新。' }
+    try { summary = validateDeploySummary(record.mrIid, record.decisionSummary) } catch { summary = '' }
     const image = finalAttachment(ctx, record)
     ctx.notify({ id, channel: record.channel, kind: 'notice', text: deploySuccessText(record.mrIid, summary), ...(image ? { attachments: [image] } : {}) })
   })
@@ -526,8 +533,8 @@ async function trackDeployment(ctx: SourceContext, record: PendingDeploy, settin
   if (job.status === 'success') {
     const updated = advance(ctx, record, { state: 'reporting' })
     if (updated) reporting(ctx, updated)
-  } else if (failed(job.status)) terminal(ctx, record, 'failed', 'The selected deploy job failed or was canceled', '测试部署失败，请人工检查并接手。')
-  else if (job.status === 'manual' || job.status === 'skipped') terminal(ctx, record, 'manual', 'The recorded play did not start the deploy job', '未能确认测试部署已触发，请人工接手。')
+  } else if (failed(job.status)) terminal(ctx, record, 'failed', 'The selected deploy job failed or was canceled', '测试部署没成功，麻烦手动处理一下。')
+  else if (job.status === 'manual' || job.status === 'skipped') terminal(ctx, record, 'manual', 'The recorded play did not start the deploy job', '没能确认测试部署已启动，麻烦手动处理一下。')
 }
 
 const API_ERROR_LIMIT = 3, API_ERROR_TIMEOUT_MS = 180_000
@@ -540,7 +547,7 @@ function deliveryApiFailed(ctx: SourceContext, record: PendingDeploy, settings: 
   if (deliveryTimedOut(ctx, record, settings)) return
   const count = (record.apiErrorCount ?? 0) + 1, since = record.apiErrorSince ?? now()
   if (count >= API_ERROR_LIMIT || !(Date.now() - Date.parse(since) < API_ERROR_TIMEOUT_MS)) {
-    terminal(ctx, record, 'manual', 'Consecutive GitLab delivery API errors', '连续无法确认 GitLab 自动部署状态，请人工确认部署。')
+    terminal(ctx, record, 'manual', 'Consecutive GitLab delivery API errors', '一直查不到 GitLab 的部署状态，麻烦手动确认一下。')
   } else advance(ctx, record, { apiErrorCount: count, apiErrorSince: since })
 }
 
