@@ -380,6 +380,34 @@ it('advertises report screenshots and scoped attachment reads, with outbound att
   expect(gitlab).toContain('relative paths in the ticket directory')
 })
 
+it('requires concise Chinese DingTalk delivery, report screenshots and Chinese MR content', () => {
+  const config = host.runtime.prompts.current().config
+  for (const role of ['orchestrator', 'worker'] as const) {
+    const parts = promptParts(config, role, undefined, undefined, 'gitlab')
+    const section = (name: string) => parts.find(part => part.name === name)!.text
+    const replies = section('runtime/replies'), communication = section('communication')
+    for (const text of [replies, communication]) {
+      expect(text).toContain('one short, natural Chinese sentence')
+      expect(text).toContain('required human review, merge or decision')
+      expect(text).toMatch(/actual (?:PR\/)?MR link/)
+      expect(text).toContain('pipeline IDs/status, test counts, build/gate commands, internal automated-review or coverage-record validation details')
+      expect(text).toContain('missing browser screenshots or substitute component tests')
+      expect(text).toContain('never in IM groups.')
+      expect(text).toContain('Never reuse attachments across tickets or groups.')
+    }
+    expect(replies).toContain('On image-capable channels (DingTalk: PNG, JPEG, GIF)')
+    expect(replies).toContain('such completion calls must include the 1–2 most representative attachment_ids with the text')
+    expect(replies).toContain('stored screenshots in orchestrator_reply with the DingTalk completion text')
+    expect(communication).toContain('the orchestrator must include the 1–2 most representative attachment_ids in orchestrator_reply with the text')
+    expect(communication).toContain('Never disclose private DingTalk content, including group images, or credentials in GitLab.')
+    expect(communication).toContain('MR titles and full descriptions must be in Chinese when created or updated')
+    const delivery = section('delivery')
+    expect(delivery).toContain('its title and entire description must be in Chinese, including section headings, change summaries, verification, risks and screenshot notes')
+    expect(delivery).toContain('Code identifiers, commands, file paths, URLs and proper nouns may stay as written.')
+    if (role === 'worker') expect(section('runtime/worker')).toContain('MR titles and full descriptions must be in Chinese when created or updated')
+  }
+})
+
 it('names only registered tools, schema options, environment variables and glossary words, with the enforced word limits', () => {
   const found = failures(), known = new Map(KNOWN_FAILURES.map(([owner, failure]) => [failure, owner]))
   const drift = [...found].filter(([failure]) => !known.has(failure)).map(([failure, owner]) => `${owner}: ${failure}`)
