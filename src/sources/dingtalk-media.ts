@@ -1,6 +1,6 @@
 /** DingTalk OAuth, inbound image downloads and outbound media uploads. */
 import { createHash } from 'node:crypto'
-import type { LookupAddress } from 'node:dns'
+import type { LookupAddress, LookupOptions } from 'node:dns'
 import dns from 'node:dns/promises'
 import { readFile } from 'node:fs/promises'
 import { BlockList, isIP, type LookupFunction } from 'node:net'
@@ -15,15 +15,28 @@ const TIMEOUT_MS = 20_000, TOKEN_REFRESH_MS = 5 * 60_000
 const MAX_IMAGES = 6, MAX_IMAGE_BYTES = 10_000_000
 export const DINGTALK_ATTACHMENT_TYPES = ['image/png', 'image/jpeg', 'image/gif'] as const
 export interface DingtalkAccount { clientId: string; clientSecret: string }
-/** Only fixed diagnostics (and numeric HTTP status codes) may reach the stored message. */
+/** Only fixed diagnostics, HTTP status codes and allowlisted response key metadata may reach the stored message. */
 class MediaError extends Error {
-  constructor(message: string, readonly status?: number) { super(message) }
+  constructor(message: string, readonly status?: number, readonly code?: string) { super(message) }
 }
 /** A credential rejection that permits one refresh without exposing the upstream response. */
 class ExpiredTokenError extends MediaError {
   constructor() { super('DingTalk access token expired', 401) }
 }
 const errorText = (error: unknown): string => error instanceof MediaError ? error.message : 'DingTalk image download failed'
+const SAFE_CAUSE_CODES = new Set([
+  'AbortError', 'TimeoutError',
+  'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'ETIMEDOUT', 'EHOSTUNREACH', 'ENETUNREACH', 'EPIPE',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET', 'UND_ERR_ABORTED',
+  'CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_GET_ISSUER_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'ERR_TLS_CERT_ALTNAME_INVALID', 'ERR_SSL_WRONG_VERSION_NUMBER',
+])
+function safeCauseCode(error: unknown): string | undefined {
+  const failure = error as { code?: unknown; cause?: { code?: unknown } } | null
+  const code = failure?.cause?.code ?? (error instanceof DOMException ? error.name : failure?.code)
+  return typeof code === 'string' && SAFE_CAUSE_CODES.has(code) ? code : undefined
+}
 const deadline = (signal?: AbortSignal): AbortSignal => {
   const timeout = AbortSignal.timeout(TIMEOUT_MS)
   return signal ? AbortSignal.any([timeout, signal]) : timeout
@@ -67,7 +80,7 @@ async function apiResult(response: Response, operation: string, authenticated: b
 export async function dingtalkRequest(path: string, body: unknown, accessToken?: string, signal?: AbortSignal): Promise<unknown> {
   const response = await fetch(API + path, { method: 'POST', redirect: 'manual', signal: deadline(signal),
     headers: { 'content-type': 'application/json', ...(accessToken ? { 'x-acs-dingtalk-access-token': accessToken } : {}) }, body: JSON.stringify(body) })
-    .catch(() => { throw new MediaError('DingTalk request failed') })
+    .catch(error => { throw new MediaError('DingTalk request failed', undefined, safeCauseCode(error)) })
   return apiResult(response, 'DingTalk request', !!accessToken)
 }
 
@@ -221,7 +234,7 @@ async function publicDownloadAddresses(url: URL, lookup: DingtalkLookup, remaini
     ])
   } catch (error) {
     if (error === timedOut || signal.aborted && signal.reason instanceof DOMException && signal.reason.name === 'TimeoutError') throw timedOut
-    throw new MediaError('DingTalk image hostname could not be resolved')
+    throw new MediaError('DingTalk image hostname could not be resolved', undefined, safeCauseCode(error))
   } finally {
     clearTimeout(timer)
     if (abort) signal.removeEventListener('abort', abort)
@@ -232,14 +245,33 @@ async function publicDownloadAddresses(url: URL, lookup: DingtalkLookup, remaini
 
 /** The HTTPS connection must use the checked records; a second DNS resolution could change their addresses. */
 function pinnedLookup(addresses: LookupAddress[]): LookupFunction {
-  return (_hostname, options, callback) => {
-    const family = options.family === 'IPv4' ? 4 : options.family === 'IPv6' ? 6 : options.family
+  return (_hostname, options: number | LookupOptions, callback) => {
+    const requested = typeof options === 'number' ? { family: options, all: false } : options
+    const family = requested.family === 'IPv4' ? 4 : requested.family === 'IPv6' ? 6 : requested.family
     const usable = family ? addresses.filter(address => address.family === family) : addresses
     const first = usable[0]
     if (!first) { callback(new Error('No validated address for the requested family'), '', 0); return }
-    if (options.all) callback(null, usable)
+    if (requested.all) callback(null, usable)
     else callback(null, first.address, first.family)
   }
+}
+
+const SAFE_DOWNLOAD_KEYS = new Set(['downloadUrl', 'code', 'errcode', 'message', 'errmsg', 'requestid', 'result'])
+const IMAGE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const MAX_IMAGE_REDIRECTS = 2
+
+/** Upgrade only the initial signed HTTP URL on its default port. Redirects must already use HTTPS. */
+function httpsImageUrl(value: string, base?: URL): URL {
+  let url: URL
+  try { url = new URL(value, base) } catch { throw new MediaError('DingTalk returned an unparseable image URL') }
+  if (url.username || url.password) throw new MediaError('DingTalk returned an image URL with embedded credentials')
+  if (!base && url.protocol === 'http:') {
+    if (url.port !== '' && url.port !== '80') throw new MediaError('DingTalk returned an HTTP image URL with a non-80 port')
+    url.port = ''
+    url.protocol = 'https:'
+  }
+  if (url.protocol !== 'https:') throw new MediaError('DingTalk returned an unsupported image URL protocol')
+  return url
 }
 
 async function imageBytes(response: Response, limit: number): Promise<Uint8Array> {
@@ -269,26 +301,37 @@ async function downloadPicture(attachments: SourceAttachments, authenticate: Din
   const expiresAt = performance.now() + TIMEOUT_MS
   const timeout = deadline(signal)
   const result = await authenticate(token => dingtalkRequest('robot/messageFiles/download', { robotCode, downloadCode: picture.downloadCode }, token, timeout), timeout)
-  let url: URL
-  try {
-    const downloadUrl = (result as { downloadUrl?: unknown } | null)?.downloadUrl
-    if (typeof downloadUrl !== 'string') throw new Error()
-    url = new URL(downloadUrl)
-    if (url.protocol !== 'https:' || url.username || url.password) throw new Error()
-  } catch { throw new MediaError('DingTalk returned an invalid HTTPS image URL') }
-  const addresses = await publicDownloadAddresses(url, lookup, expiresAt - performance.now(), timeout)
-  timeout.throwIfAborted()
-  // The signed URL is short-lived. Never follow a redirect or forward the OAuth token to it.
-  const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses) } })
+  const downloadUrl = (result as { downloadUrl?: unknown } | null)?.downloadUrl
+  if (typeof downloadUrl !== 'string' || !downloadUrl.trim()) {
+    const keys = Object.keys(result !== null && typeof result === 'object' ? result : {})
+    const safeKeys = keys.filter(key => SAFE_DOWNLOAD_KEYS.has(key))
+    throw new MediaError(`DingTalk returned no image download URL (empty=${downloadUrl === ''}, keys=${safeKeys.join(',') || 'none'}, otherKeys=${keys.length - safeKeys.length})`)
+  }
+  let url = httpsImageUrl(downloadUrl)
   let data: Uint8Array, declared: string | undefined
-  try {
-    const init = { signal: timeout, redirect: 'manual' as const, dispatcher }
-    const response = await fetch(url, init)
-    data = await imageBytes(response, limit)
-    declared = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
-  } finally { await dispatcher.destroy().catch(() => {}) }
+  for (let redirects = 0; ; redirects++) {
+    const addresses = await publicDownloadAddresses(url, lookup, expiresAt - performance.now(), timeout)
+    timeout.throwIfAborted()
+    // Every hop has its own validated IPs and TLS connection, without forwarding the OAuth token.
+    const dispatcher = new Agent({ connect: { lookup: pinnedLookup(addresses), rejectUnauthorized: true } })
+    try {
+      const init = { signal: timeout, redirect: 'manual' as const, credentials: 'omit' as const, dispatcher }
+      const response = await fetch(url, init)
+      const location = response.headers.get('location')
+      if (IMAGE_REDIRECT_STATUSES.has(response.status) && location) {
+        await response.body?.cancel().catch(() => {})
+        if (redirects >= MAX_IMAGE_REDIRECTS) throw new MediaError('DingTalk image redirect limit exceeded')
+        url = httpsImageUrl(location, url)
+        continue
+      }
+      data = await imageBytes(response, limit)
+      declared = response.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
+      break
+    } finally { await dispatcher.destroy().catch(() => {}) }
+  }
   const mediaType = sniffImage(data)
-  if (!mediaType || declared && declared !== 'application/octet-stream' && declared !== mediaType) throw new MediaError('DingTalk image format is invalid or unsupported')
+  if (declared === 'image/jpg') declared = 'image/jpeg'
+  if (!mediaType || declared && !['application/octet-stream', 'binary/octet-stream', mediaType].includes(declared)) throw new MediaError('DingTalk image format is invalid or unsupported')
   timeout.throwIfAborted()
   const name = `dingtalk-${picture.source}-${index + 1}.${IMAGE_EXTENSIONS[mediaType]}`
   const stored = await attachments.saveImage({ data, mediaType, name }).catch(() => { throw new MediaError('DingTalk image could not be stored') })
@@ -316,7 +359,11 @@ export async function downloadDingtalkPictures(attachments: SourceAttachments | 
       const image = await downloadPicture(attachments, authenticate, robotCode, picture, index, limit, lookup, signal)
       remaining -= image.bytes
       results.push({ image })
-    } catch (error) { results.push({ error: errorText(error) }) }
+    } catch (error) {
+      const reason = errorText(error)
+      console.warn('DingTalk image download failed', { reason, code: safeCauseCode(error) })
+      results.push({ error: reason })
+    }
   }
   return results
 }

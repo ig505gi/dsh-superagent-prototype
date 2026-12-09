@@ -1,12 +1,21 @@
 import { randomUUID } from 'node:crypto'
+import type { LookupAddress, LookupOptions } from 'node:dns'
 import dns from 'node:dns/promises'
-import { afterEach, expect, it, vi } from 'vitest'
+import type { LookupFunction } from 'node:net'
+import { Agent } from 'undici'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { dingtalkAccessToken, downloadDingtalkPictures, type DingtalkLookup, type DingtalkPicture } from '../src/sources/dingtalk-media.ts'
 import type { SourceAttachments } from '../src/sources/kind.ts'
 import { sniffImage } from '../src/infra/image.ts'
 
+vi.mock('undici', async importOriginal => {
+  const actual = await importOriginal<typeof import('undici')>()
+  return { ...actual, Agent: vi.fn(function (options?: Agent.Options) { return new actual.Agent(options) }) }
+})
+
 const account = () => ({ clientId: randomUUID(), clientSecret: 'synthetic-credential' })
 const png = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1])
+const jpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0])
 const pictures = (...codes: string[]): DingtalkPicture[] => codes.map(downloadCode => ({ downloadCode, source: 'message' }))
 const publicLookup: DingtalkLookup = async () => [{ address: '8.8.8.8', family: 4 }, { address: '2606:4700:4700::1111', family: 6 }]
 function storage(maxImageBytes = 10_000_000, maxMessageImageBytes = 20_000_000): SourceAttachments {
@@ -15,8 +24,9 @@ function storage(maxImageBytes = 10_000_000, maxMessageImageBytes = 20_000_000):
     saveImage: vi.fn(async ({ data, mediaType, name }) => ({ id: randomUUID(), mediaType, name, bytes: data.byteLength })) }
 }
 function downloads(responses: Record<string, () => Response>, urls: Record<string, string> = {}) {
-  const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit) => {
+  const fetchMock = vi.fn(async (url: string | URL, init?: RequestInit & { dispatcher?: Agent }) => {
     const address = String(url)
+    expect(new URL(address).protocol).toBe('https:')
     if (address.endsWith('/oauth2/accessToken')) return Response.json({ accessToken: 'synthetic-token' })
     if (address.endsWith('/robot/messageFiles/download')) {
       const { downloadCode } = JSON.parse(String(init?.body)) as { downloadCode: string }
@@ -24,12 +34,28 @@ function downloads(responses: Record<string, () => Response>, urls: Record<strin
       return Response.json({ downloadUrl: urls[downloadCode] ?? `https://files.example.invalid/${downloadCode}` })
     }
     expect(init?.redirect).toBe('manual')
-    expect(new Headers(init?.headers).has('x-acs-dingtalk-access-token')).toBe(false)
+    expect(init?.credentials).toBe('omit')
+    const headers = new Headers(init?.headers)
+    for (const name of ['x-acs-dingtalk-access-token', 'authorization', 'proxy-authorization', 'cookie']) expect(headers.has(name)).toBe(false)
     return responses[new URL(address).pathname.slice(1)]!()
   })
   vi.stubGlobal('fetch', fetchMock)
   return fetchMock
 }
+function expectPinnedLookup(index: number, hostname: string, records: readonly LookupAddress[]) {
+  const connect = vi.mocked(Agent).mock.calls[index]?.[0]?.connect
+  expect(connect).toMatchObject({ lookup: expect.any(Function), rejectUnauthorized: true })
+  const { lookup } = connect as { lookup: (hostname: string, options: number | LookupOptions, callback: Parameters<LookupFunction>[2]) => void }
+  const callback = vi.fn(), ipv4 = records.find(record => record.family === 4)!, ipv6 = records.find(record => record.family === 6)!
+  lookup(hostname, { all: true }, callback)
+  lookup(hostname, 0, callback)
+  lookup(hostname, 4, callback)
+  lookup(hostname, 6, callback)
+  lookup(hostname, { family: 'IPv6', all: true }, callback)
+  lookup(hostname, { family: 'IPv4' }, callback)
+  expect(callback.mock.calls).toEqual([[null, records], [null, records[0]!.address, records[0]!.family], [null, ipv4.address, 4], [null, ipv6.address, 6], [null, [ipv6]], [null, ipv4.address, 4]])
+}
+beforeEach(() => { vi.mocked(Agent).mockClear(); vi.spyOn(console, 'warn').mockImplementation(() => {}) })
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers() })
 
 it('shares one in-flight OAuth refresh, caches until five minutes before expiry, and separates accounts', async () => {
@@ -71,7 +97,7 @@ it('abandons only the cancelled token waiter and retries failed refreshes with s
 
 it.each([
   [png, 'image/png'],
-  [Uint8Array.from([0xff, 0xd8, 0xff, 0xe0]), 'image/jpeg'],
+  [jpeg, 'image/jpeg'],
   [Buffer.from('GIF89a'), 'image/gif'],
   [Buffer.from('RIFF0000WEBP'), 'image/webp'],
 ] as const)('detects image magic and stores the detected media format (%#)', async (bytes, mediaType) => {
@@ -84,20 +110,222 @@ it.each([
   expect(fetchMock).toHaveBeenCalledTimes(3)
 })
 
-it('rejects claimed image MIME without matching magic, mismatched MIME, non-HTTPS URLs and redirects', async () => {
+it.each([
+  [jpeg, 'Image/JPG; charset=binary', 'image/jpeg'],
+  [png, 'binary/octet-stream', 'image/png'],
+  [png, '', 'image/png'],
+] as const)('accepts common OSS content types when the declared and detected types agree (%#)', async (bytes, contentType, mediaType) => {
   const attachments = storage()
-  const fetchMock = downloads({
+  downloads({ valid: () => new Response(bytes, { headers: { 'content-type': contentType } }) })
+  expect(await downloadDingtalkPictures(attachments, account(), 'bot', pictures('valid'), undefined, publicLookup))
+    .toEqual([{ image: expect.objectContaining({ mediaType }) }])
+  expect(attachments.saveImage).toHaveBeenCalledOnce()
+})
+
+it('rejects claimed image MIME without matching magic, mismatched MIME and non-image content types', async () => {
+  const attachments = storage()
+  downloads({
     spoofed: () => new Response('not an image', { headers: { 'content-type': 'image/png' } }),
     mismatch: () => new Response(png, { headers: { 'content-type': 'image/jpeg' } }),
-    redirect: () => new Response(null, { status: 302, headers: { location: 'http://files.example.invalid/redirected' } }),
+    alias: () => new Response(png, { headers: { 'content-type': 'image/jpg' } }),
+    html: () => new Response(png, { headers: { 'content-type': 'text/html' } }),
+    binary: () => new Response('not an image', { headers: { 'content-type': 'binary/octet-stream' } }),
     valid: () => new Response(png, { headers: { 'content-type': 'image/png' } }),
-  }, { insecure: 'http://files.example.invalid/private-signed-url' })
-  const results = await downloadDingtalkPictures(attachments, account(), 'bot', pictures('spoofed', 'mismatch', 'insecure', 'redirect', 'valid'), undefined, publicLookup)
-  expect(results).toEqual([{ error: expect.stringContaining('format') }, { error: expect.stringContaining('format') },
-    { error: expect.stringContaining('HTTPS') }, { error: expect.stringContaining('302') }, { image: expect.objectContaining({ mediaType: 'image/png' }) }])
-  expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith('http:'))).toBe(false)
-  expect(JSON.stringify(results)).not.toMatch(/private-signed-url|files\.example\.invalid/)
+  })
+  const results = await downloadDingtalkPictures(attachments, account(), 'bot', pictures('spoofed', 'mismatch', 'alias', 'html', 'binary', 'valid'), undefined, publicLookup)
+  expect(results).toEqual([...Array.from({ length: 5 }, () => ({ error: 'DingTalk image format is invalid or unsupported' })),
+    { image: expect.objectContaining({ mediaType: 'image/png' }) }])
   expect(attachments.saveImage).toHaveBeenCalledOnce()
+})
+
+it.each(['', ':80'])('upgrades the initial HTTP signed URL to a pinned HTTPS download (port %s)', async port => {
+  const attachments = storage(), lookup = vi.fn(publicLookup)
+  const fetchMock = downloads({ valid: () => new Response(png) }, { valid: `http://files.example.invalid${port}/valid?signature=fixture-signature` })
+  expect(await downloadDingtalkPictures(attachments, account(), 'bot', pictures('valid'), undefined, lookup))
+    .toEqual([{ image: expect.objectContaining({ mediaType: 'image/png' }) }])
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  expect(String(fetchMock.mock.calls[2]![0])).toBe('https://files.example.invalid/valid?signature=fixture-signature')
+  expect(lookup).toHaveBeenCalledExactlyOnceWith('files.example.invalid', { all: true })
+  expectPinnedLookup(0, 'files.example.invalid', await publicLookup('files.example.invalid', { all: true }))
+  expect(fetchMock.mock.calls[2]![1]?.dispatcher?.destroyed).toBe(true)
+})
+
+it('applies the same full public IP checks after upgrading HTTP URLs', async () => {
+  const attachments = storage(), lookup = vi.fn<DingtalkLookup>().mockResolvedValue([{ address: '8.8.8.8', family: 4 }, { address: '10.1.2.3', family: 4 }])
+  const fetchMock = downloads({}, { literal: 'http://127.0.0.1/blocked', mixed: 'http://files.example.invalid/blocked' })
+  expect(await downloadDingtalkPictures(attachments, account(), 'bot', pictures('literal', 'mixed'), undefined, lookup))
+    .toEqual([{ error: expect.stringContaining('public IP') }, { error: expect.stringContaining('public IP') }])
+  expect(lookup).toHaveBeenCalledExactlyOnceWith('files.example.invalid', { all: true })
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  expect(Agent).not.toHaveBeenCalled()
+  expect(attachments.saveImage).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['fixture-unparseable-url', 'DingTalk returned an unparseable image URL'],
+  ['https://:fixture-value@files.example.invalid/valid', 'DingTalk returned an image URL with embedded credentials'],
+  ['http://fixture-user@files.example.invalid/valid', 'DingTalk returned an image URL with embedded credentials'],
+  ['ftp://files.example.invalid/valid', 'DingTalk returned an unsupported image URL protocol'],
+  ['file:///fixture-image.png', 'DingTalk returned an unsupported image URL protocol'],
+  ['data:image/png;base64,fixture', 'DingTalk returned an unsupported image URL protocol'],
+  ['http://files.example.invalid:8080/valid?signature=fixture', 'DingTalk returned an HTTP image URL with a non-80 port'],
+  ['http://files.example.invalid:443/valid', 'DingTalk returned an HTTP image URL with a non-80 port'],
+])('rejects invalid initial URLs with a fixed, non-sensitive diagnostic (%#)', async (url, reason) => {
+  const attachments = storage(), lookup = vi.fn(publicLookup)
+  const fetchMock = downloads({}, { blocked: url })
+  expect(await downloadDingtalkPictures(attachments, account(), 'bot', pictures('blocked'), undefined, lookup)).toEqual([{ error: reason }])
+  expect(console.warn).toHaveBeenCalledExactlyOnceWith('DingTalk image download failed', { reason, code: undefined })
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+  expect(lookup).not.toHaveBeenCalled()
+  expect(attachments.saveImage).not.toHaveBeenCalled()
+})
+
+it.each([
+  { field: {}, empty: false, keys: 'code,errcode,message,errmsg,requestid,result' },
+  { field: { downloadUrl: '' }, empty: true, keys: 'downloadUrl,code,errcode,message,errmsg,requestid,result' },
+  { field: { downloadUrl: '   ' }, empty: false, keys: 'downloadUrl,code,errcode,message,errmsg,requestid,result' },
+  { field: { downloadUrl: { nested: 'fixture-private-value' } }, empty: false, keys: 'downloadUrl,code,errcode,message,errmsg,requestid,result' },
+])('diagnoses missing or unusable download URLs using only safe key names and counts (%#)', async ({ field, empty, keys }) => {
+  const attachments = storage(), lookup = vi.fn(publicLookup)
+  const result = { ...field, code: 'fixture-private-code', errcode: 'fixture-private-errcode', message: 'fixture-private-message',
+    errmsg: 'fixture-private-errmsg', requestid: 'fixture-private-id', result: { nested: 'fixture-private-result' }, 'fixture-private-key': 'fixture-private-value' }
+  const fetchMock = downloads({})
+  fetchMock.mockImplementationOnce(fetchMock.getMockImplementation()!).mockResolvedValueOnce(Response.json(result))
+  const reason = `DingTalk returned no image download URL (empty=${empty}, keys=${keys}, otherKeys=1)`
+  const results = await downloadDingtalkPictures(attachments, account(), 'bot', pictures('fixture-private-download-code'), undefined, lookup)
+  expect(results).toEqual([{ error: reason }])
+  expect(console.warn).toHaveBeenCalledExactlyOnceWith('DingTalk image download failed', { reason, code: undefined })
+  expect(JSON.stringify([results, vi.mocked(console.warn).mock.calls])).not.toContain('fixture-private')
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+  expect(lookup).not.toHaveBeenCalled()
+  expect(attachments.saveImage).not.toHaveBeenCalled()
+})
+
+it.each([{ statuses: [302] }, { statuses: [301, 303] }, { statuses: [307, 308] }])('follows one or two HTTPS redirects with a fresh validated and pinned TLS connection for every hop (%#)', async ({ statuses }) => {
+  const attachments = storage()
+  const initialUrl = 'https://media.example.invalid/media/download.to?signature=fixture-first'
+  const intermediateUrl = 'https://oss.example.invalid/next'
+  const finalUrl = 'https://oss.example.invalid/valid?signature=fixture-last'
+  const urls = statuses.length === 1 ? [initialUrl, finalUrl] : [initialUrl, intermediateUrl, finalUrl]
+  const locations = statuses.length === 1 ? [finalUrl] : [intermediateUrl, '/valid?signature=fixture-last']
+  const redirects = statuses.map((status, index) => new Response('fixture redirect body', { status, headers: { location: locations[index]! } }))
+  const cancels = redirects.map(response => vi.spyOn(response.body!, 'cancel'))
+  const checkedRecords = [
+    [{ address: '8.8.8.8', family: 4 }, { address: '2606:4700:4700::1111', family: 6 }],
+    [{ address: '1.1.1.1', family: 4 }, { address: '2001:4860:4860::8888', family: 6 }],
+    [{ address: '9.9.9.9', family: 4 }, { address: '2620:fe::fe', family: 6 }],
+  ].slice(0, urls.length)
+  const lookup = vi.fn<DingtalkLookup>()
+  for (const [index, records] of checkedRecords.entries()) {
+    lookup.mockImplementationOnce(async () => {
+      if (index > 0) {
+        expect(cancels[index - 1]).toHaveBeenCalledOnce()
+        expect(vi.mocked(Agent).mock.instances[index - 1]?.destroyed).toBe(true)
+      }
+      return records
+    })
+  }
+  const fetchMock = downloads({ 'media/download.to': () => redirects[0]!, next: () => redirects[1]!, valid: () => new Response(png) }, { start: initialUrl })
+  expect(await downloadDingtalkPictures(attachments, account(), 'bot', pictures('start'), undefined, lookup))
+    .toEqual([{ image: expect.objectContaining({ mediaType: 'image/png' }) }])
+  expect(lookup.mock.calls).toEqual(urls.map(url => [new URL(url).hostname, { all: true }]))
+  const requests = fetchMock.mock.calls.slice(2)
+  expect(requests.map(([url]) => String(url))).toEqual(urls)
+  expect(requests[0]![1]?.signal).toBeInstanceOf(AbortSignal)
+  expect(new Set(requests.map(([, init]) => init?.signal)).size).toBe(1)
+  expect(new Set(requests.map(([, init]) => init?.dispatcher)).size).toBe(urls.length)
+  expect(Agent).toHaveBeenCalledTimes(urls.length)
+  for (const [index, [url, init]] of requests.entries()) {
+    expectPinnedLookup(index, new URL(url).hostname, checkedRecords[index]!)
+    expect(init?.dispatcher).toBe(vi.mocked(Agent).mock.instances[index])
+    expect(init?.dispatcher?.destroyed).toBe(true)
+  }
+  for (const cancel of cancels) expect(cancel).toHaveBeenCalledOnce()
+  expect(attachments.saveImage).toHaveBeenCalledOnce()
+  expect(console.warn).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['http://files.example.invalid/next', 'DingTalk returned an unsupported image URL protocol', false],
+  ['https://fixture-user@files.example.invalid/next', 'DingTalk returned an image URL with embedded credentials', false],
+  ['https://[invalid', 'DingTalk returned an unparseable image URL', false],
+  ['https://127.0.0.1/next', 'DingTalk image URL must resolve only to public IP addresses', false],
+  ['https://redirect.example.invalid/next', 'DingTalk image URL must resolve only to public IP addresses', true],
+] as const)('rejects unsafe redirect targets and destroys the previous connection (%#)', async (location, reason, resolveTarget) => {
+  const attachments = storage()
+  const lookup = vi.fn<DingtalkLookup>().mockImplementationOnce(publicLookup)
+    .mockResolvedValueOnce([{ address: '8.8.8.8', family: 4 }, { address: '192.168.1.2', family: 4 }])
+  const redirect = new Response('fixture redirect body', { status: 302, headers: { location } })
+  const cancel = vi.spyOn(redirect.body!, 'cancel')
+  const fetchMock = downloads({ start: () => redirect })
+  expect(await downloadDingtalkPictures(attachments, account(), 'bot', pictures('start'), undefined, lookup)).toEqual([{ error: reason }])
+  expect(lookup.mock.calls).toEqual([['files.example.invalid', { all: true }], ...(resolveTarget ? [['redirect.example.invalid', { all: true }]] : [])])
+  expect(cancel).toHaveBeenCalledOnce()
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  expect(Agent).toHaveBeenCalledOnce()
+  expect(fetchMock.mock.calls[2]![1]?.dispatcher?.destroyed).toBe(true)
+  expect(attachments.saveImage).not.toHaveBeenCalled()
+  expect(console.warn).toHaveBeenCalledExactlyOnceWith('DingTalk image download failed', { reason, code: undefined })
+})
+
+it('rejects a redirect response without a location', async () => {
+  const attachments = storage(), lookup = vi.fn(publicLookup)
+  const redirect = new Response('fixture redirect body', { status: 302 })
+  const cancel = vi.spyOn(redirect.body!, 'cancel')
+  const fetchMock = downloads({ start: () => redirect })
+  expect(await downloadDingtalkPictures(attachments, account(), 'bot', pictures('start'), undefined, lookup))
+    .toEqual([{ error: 'DingTalk image fetch failed with HTTP 302' }])
+  expect(cancel).toHaveBeenCalledOnce()
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  expect(lookup).toHaveBeenCalledOnce()
+  expect(fetchMock.mock.calls[2]![1]?.dispatcher?.destroyed).toBe(true)
+  expect(attachments.saveImage).not.toHaveBeenCalled()
+})
+
+it('rejects a third redirect and cancels every redirect body', async () => {
+  const attachments = storage(), lookup = vi.fn(publicLookup)
+  const redirects = ['second', 'third', 'fourth'].map(next => new Response('fixture redirect body', { status: 302, headers: { location: `/${next}` } }))
+  const cancels = redirects.map(response => vi.spyOn(response.body!, 'cancel'))
+  const fetchMock = downloads({ start: () => redirects[0]!, second: () => redirects[1]!, third: () => redirects[2]! })
+  expect(await downloadDingtalkPictures(attachments, account(), 'bot', pictures('start'), undefined, lookup))
+    .toEqual([{ error: 'DingTalk image redirect limit exceeded' }])
+  expect(fetchMock.mock.calls.slice(2).map(([url]) => new URL(url).pathname)).toEqual(['/start', '/second', '/third'])
+  expect(lookup.mock.calls).toEqual(Array.from({ length: 3 }, () => ['files.example.invalid', { all: true }]))
+  expect(Agent).toHaveBeenCalledTimes(3)
+  for (const cancel of cancels) expect(cancel).toHaveBeenCalledOnce()
+  expect(vi.mocked(Agent).mock.instances.every(agent => agent.destroyed)).toBe(true)
+  expect(attachments.saveImage).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['ECONNRESET', 'ECONNRESET'],
+  ['ERR_TLS_CERT_ALTNAME_INVALID', 'ERR_TLS_CERT_ALTNAME_INVALID'],
+  ['FIXTURE_PRIVATE_CODE', undefined],
+])('logs only allowlisted network error codes and a safe reason on download failure (%#)', async (code, safeCode) => {
+  const attachments = storage(), signedUrl = 'https://files.example.invalid/failed?signature=fixture-private-signature'
+  const fetchMock = downloads({ failed: () => { throw new TypeError(`fixture-private fetch diagnostic ${signedUrl}`, {
+    cause: Object.assign(new Error('fixture-private DNS or TLS diagnostic'), { code }),
+  }) } }, { failed: signedUrl })
+  const results = await downloadDingtalkPictures(attachments, account(), 'bot', pictures('failed'), undefined, publicLookup)
+  expect(results).toEqual([{ error: 'DingTalk image download failed' }])
+  expect(console.warn).toHaveBeenCalledExactlyOnceWith('DingTalk image download failed', { reason: 'DingTalk image download failed', code: safeCode })
+  expect(JSON.stringify([results, vi.mocked(console.warn).mock.calls])).not.toMatch(/files\.example\.invalid|fixture-private|FIXTURE_PRIVATE/)
+  expect(fetchMock.mock.calls[2]![1]?.dispatcher?.destroyed).toBe(true)
+  expect(attachments.saveImage).not.toHaveBeenCalled()
+})
+
+it('preserves only a safe cause code when the signed URL request itself fails', async () => {
+  const attachments = storage(), lookup = vi.fn(publicLookup)
+  const fetchMock = downloads({})
+  fetchMock.mockImplementationOnce(fetchMock.getMockImplementation()!).mockRejectedValueOnce(new TypeError('fixture-private request diagnostic', {
+    cause: Object.assign(new Error('fixture-private transport diagnostic'), { code: 'UND_ERR_CONNECT_TIMEOUT' }),
+  }))
+  expect(await downloadDingtalkPictures(attachments, account(), 'bot', pictures('failed'), undefined, lookup))
+    .toEqual([{ error: 'DingTalk request failed' }])
+  expect(console.warn).toHaveBeenCalledExactlyOnceWith('DingTalk image download failed', { reason: 'DingTalk request failed', code: 'UND_ERR_CONNECT_TIMEOUT' })
+  expect(fetchMock).toHaveBeenCalledTimes(2)
+  expect(lookup).not.toHaveBeenCalled()
+  expect(attachments.saveImage).not.toHaveBeenCalled()
 })
 
 it('checks Content-Length and streaming bytes, and enforces the total attachment budget without dropping the good images', async () => {
@@ -166,13 +394,14 @@ it.each([
 it('uses the default all-address DNS lookup, pins the checked records to the HTTPS request, and hides DNS failures', async () => {
   const attachments = storage(), lookup = vi.spyOn(dns as { lookup: DingtalkLookup }, 'lookup')
     .mockResolvedValueOnce([...await publicLookup('files.example.invalid', { all: true })])
-    .mockRejectedValueOnce(new Error('private DNS diagnostic'))
+    .mockRejectedValueOnce(Object.assign(new Error('private DNS diagnostic'), { code: 'EAI_AGAIN' }))
   const fetchMock = downloads({ valid: () => new Response(png) })
   const results = await downloadDingtalkPictures(attachments, account(), 'bot', pictures('valid', 'failed'))
   expect(lookup.mock.calls).toEqual([['files.example.invalid', { all: true }], ['files.example.invalid', { all: true }]])
   expect(fetchMock.mock.calls[2]![1]).toMatchObject({ redirect: 'manual', dispatcher: expect.any(Object) })
   expect(fetchMock).toHaveBeenCalledTimes(4)
   expect(results).toEqual([{ image: expect.any(Object) }, { error: 'DingTalk image hostname could not be resolved' }])
+  expect(console.warn).toHaveBeenCalledExactlyOnceWith('DingTalk image download failed', { reason: 'DingTalk image hostname could not be resolved', code: 'EAI_AGAIN' })
   expect(attachments.saveImage).toHaveBeenCalledOnce()
 })
 
@@ -198,6 +427,36 @@ it('times out a hanging DNS lookup within the remaining picture budget and conti
   expect(complete).toHaveBeenCalledOnce()
   expect(await pending).toEqual([{ error: 'DingTalk image hostname resolution timed out' }, { image: expect.any(Object) }])
   expect(attachments.saveImage).toHaveBeenCalledOnce()
+  expect(vi.getTimerCount()).toBe(0)
+})
+
+it('uses the remaining picture deadline for DNS resolution after a redirect', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+  const attachments = storage(), firstImageResponse = Promise.withResolvers<Response>()
+  const fetchMock = downloads({})
+  const response = new Response('fixture redirect body', { status: 302, headers: { location: 'https://oss.example.invalid/valid' } })
+  const cancel = vi.spyOn(response.body!, 'cancel')
+  fetchMock.mockImplementationOnce(fetchMock.getMockImplementation()!).mockImplementationOnce(fetchMock.getMockImplementation()!)
+    .mockReturnValueOnce(firstImageResponse.promise)
+  const lookup = vi.fn<DingtalkLookup>().mockImplementationOnce(publicLookup).mockImplementationOnce(() => new Promise(() => {}))
+  const complete = vi.fn()
+  const pending = downloadDingtalkPictures(attachments, account(), 'bot', pictures('start'), undefined, lookup)
+    .then(results => { complete(results); return results })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  await vi.advanceTimersByTimeAsync(19_950)
+  firstImageResponse.resolve(response)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(lookup).toHaveBeenNthCalledWith(2, 'oss.example.invalid', { all: true })
+  expect(cancel).toHaveBeenCalledOnce()
+  expect(fetchMock.mock.calls[2]![1]?.dispatcher?.destroyed).toBe(true)
+  await vi.advanceTimersByTimeAsync(49)
+  expect(complete).not.toHaveBeenCalled()
+  await vi.advanceTimersByTimeAsync(1)
+  expect(complete).toHaveBeenCalledOnce()
+  expect(await pending).toEqual([{ error: 'DingTalk image hostname resolution timed out' }])
+  expect(fetchMock).toHaveBeenCalledTimes(3)
+  expect(attachments.saveImage).not.toHaveBeenCalled()
   expect(vi.getTimerCount()).toBe(0)
 })
 
