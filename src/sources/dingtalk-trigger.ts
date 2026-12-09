@@ -5,7 +5,7 @@ import type { DingtalkConfig } from './dingtalk.ts'
 import type { SourceContext } from './host.ts'
 import { dingtalkContextMessage } from './dingtalk-context.ts'
 import { downloadDingtalkPictures, type DingtalkAccount, type DingtalkLookup, type DingtalkPicture, type PictureResult } from './dingtalk-media.ts'
-import { parseDingtalkBody, parseDingtalkReply, picturesOf, renderDingtalkParts, stripBotMention } from './dingtalk-message.ts'
+import { parseDingtalkBody, parseDingtalkReply, picturesOf, quoteText, renderDingtalkParts, stripBotMention } from './dingtalk-message.ts'
 
 const SOURCE = 'dingtalk'
 const GroupMessage = z.object({
@@ -82,19 +82,16 @@ export async function receiveDingtalk(ctx: SourceContext, input: unknown, option
   // Redelivered callbacks must not download or store the same attachments again.
   const id = key(SOURCE, group.conversationId, group.msgId), refused = key('dingtalk-answer-refused', id)
   if (ctx.triggers.get(id) || ctx.receipt(refused)) return
-  let parts = parseDingtalkBody(input)
+  const parts = parseDingtalkBody(input)
   if (!parts) return
   const quote = parseDingtalkReply(input), quoted = picturesOf(quote?.parts ?? [])
   const pictures = [...picturesOf(parts), ...quoted]
   const bot = group.atUsers?.find(user => user.dingtalkId === group.chatbotUserId)
   const names = [group.robotCode, group.chatbotUserId, group.chatbotNick, group.chatbotName, group.robotNick, bot?.name, bot?.nick]
-  // A callback can contain only the bot mention plus pictures even when the display name is unavailable.
-  const written = parts.filter(part => typeof part === 'string').join('').trim()
-  if (pictures.length && /^@[^\s@]*$/.test(written)) parts = picturesOf(parts)
   const body = (results?: ReadonlyMap<DingtalkPicture, PictureResult>) => {
     const content = stripBotMention(renderDingtalkParts(parts, results), names)
     const markers = quoted.map(picture => !results || 'image' in (results.get(picture) ?? {}) ? '[引用图片]' : '[图片下载失败]')
-    return [content, markers.join('')].filter(Boolean).join('\n')
+    return [content, markers.join('')].filter(Boolean).join('\n') || (quote ? '[引用消息]' : '')
   }
   const initialText = body()
   if (!initialText) return
@@ -112,7 +109,7 @@ export async function receiveDingtalk(ctx: SourceContext, input: unknown, option
   const results = new Map(pictures.map((picture, index) => [picture, downloaded[index]!] as const))
   const images = downloaded.flatMap(result => 'image' in result ? [result.image] : [])
   const errors = downloaded.flatMap((result, index) => 'error' in result ? [`${pictures[index]!.source} image ${index + 1}: ${result.error}`] : [])
-  const replyTo = quote && { ...quote.meta, ...(quote.parts.length ? { text: renderDingtalkParts(quote.parts, results) } : {}),
+  const replyTo = quote && { ...quote.meta, ...(quote.parts.length ? { text: quoteText(renderDingtalkParts(quote.parts, results)) } : {}),
     ...images.some(image => image.source === 'reply') ? { images: images.filter(image => image.source === 'reply') } : {} }
   message.text.content = body(results)
   const trigger = dingtalkTrigger(message, undefined, images, replyTo)

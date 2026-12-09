@@ -75,6 +75,22 @@ it('pages only earlier human messages received by the same robot and includes on
   await expect(read(`dingtalk/${id}/history/extra`)).rejects.toThrow('Unknown context resource')
 })
 
+it('persists a mention-only text quote and recovers it in later DingTalk group history', async () => {
+  const store = h.runtime.store, ctx = h.runtime.context(dingtalkKind)
+  await receiveDingtalk(ctx, message('quoted-only', 10, { chatbotNick: '机器人', text: { content: '@机器人',
+    repliedMsg: { msgId: 'original', msgType: 'text', content: { text: '先把这里改成组织结构' } },
+  } }))
+  await h.runtime.idle()
+  const id = key('dingtalk', 'group-a', 'quoted-only'), row = store.db.prepare('SELECT value FROM trigger WHERE id = ?').get(id)!
+  expect(JSON.parse(String(row.value))).toMatchObject({ text: '[引用消息]', meta: { replyTo: { messageId: 'original', text: '先把这里改成组织结构' } } })
+
+  await receiveDingtalk(ctx, message('quote-followup', 20))
+  await h.runtime.idle()
+  const followup = key('dingtalk', 'group-a', 'quote-followup'), summary = '[引用消息]\n[引用] 先把这里改成组织结构'
+  expect(store.triggers.get(followup)?.meta.context).toEqual([expect.objectContaining({ id: 'quoted-only', text: summary })])
+  expect(await read(`dingtalk/${followup}/history`)).toMatchObject({ items: [expect.objectContaining({ trigger_id: id, text: summary })] })
+})
+
 it('stores only attachment references from the real source context, excluding the callback credentials and download URL', async () => {
   const token = 'synthetic-oauth-value', downloadCode = 'synthetic-file-code', webhook = 'synthetic-session-webhook', secret = 'synthetic-app-secret'
   const fetchMock = vi.fn().mockResolvedValueOnce(Response.json({ accessToken: token }))
