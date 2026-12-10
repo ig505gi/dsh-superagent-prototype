@@ -392,6 +392,23 @@ it('switches the idle main profile across providers and uses the worker selectio
   expect(tools.filter(tool => tool.name.startsWith('orchestrator_'))).toHaveLength(6)
 })
 
+it('resolves the latest Profile parameters for new workers and reuses the launch cache for thirty minutes', async () => {
+  const f = await open(), first = await f.acceptedTicket()
+  expect(f.adapter.binding(first.owner)).toMatchObject({ profile: executorProfile })
+  f.daemon.profiles = f.daemon.profiles.map(profile => profile.profileId === executorProfile.profileId
+    ? { ...profile, model: 'example-codex-v2', thinkingOptionId: 'low' } : profile)
+  const cached = await f.acceptedTicket()
+  expect(f.adapter.binding(cached.owner)).toMatchObject({ profile: executorProfile })
+  const now = Date.now(), clock = vi.spyOn(Date, 'now').mockReturnValue(now + 30 * 60 * 1000 + 1)
+  try {
+    const refreshed = await f.acceptedTicket()
+    expect(f.adapter.binding(refreshed.owner)).toMatchObject({ profile: { ...executorProfile, model: 'example-codex-v2', thinkingOptionId: 'low' } })
+    expect(f.daemon.creates.at(-1)).toMatchObject({ provider: 'codex', model: 'example-codex-v2', thinkingOptionId: 'low' })
+  } finally { clock.mockRestore() }
+  expect(f.adapter.binding(first.owner)).toMatchObject({ profile: executorProfile })
+  expect(f.adapter.binding(cached.owner)).toMatchObject({ profile: executorProfile })
+})
+
 it('preserves the working Codex binding when Pi creation fails and recovers when Codex is saved again', async () => {
   const f = await open(), owner = f.runtime.masterId
   const save = (model: typeof assessorProfile) => f.runtime.settings.save('eval', { ...f.runtime.store.settings().eval, model },

@@ -352,7 +352,7 @@ const TEXT = {
   'addressed.direct': ['私聊', 'Direct message'],
   executorIntro: ['执行器执行派工：每个工单一个执行器 Session 和执行目录。', 'The Executor runs Assignments: one Executor Session and directory per Ticket.'],
   executorProfile: ['执行器 Profile', 'Executor Profile'],
-  executorProfileHint: ['保存后，新建的执行器会话会使用这个 Profile。', 'New executor sessions use this Profile after saving.'],
+  executorProfileHint: ['保存后，新建的执行器会话会按这个 Profile 读取最新参数（最多缓存 30 分钟）。', 'New executor sessions read this Profile’s latest parameters after saving (cached for up to 30 minutes).'],
   assignmentReportShort: ['报告：{state}', 'Report: {state}'],
   assignmentSpan: ['{from} → {to}', '{from} → {to}'],
   inputUndelivered: ['未送达', 'Undelivered'],

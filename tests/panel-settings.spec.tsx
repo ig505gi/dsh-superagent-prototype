@@ -29,7 +29,7 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   await click(zh['mode.auto'])
   await type(field<HTMLInputElement>(zh.evalTimeout), '180')
-  const profile = { profileId: 'code-profile', name: 'Repository work', provider: 'codex', model: 'worker-model', modeId: 'full-access', thinkingOptionId: 'high' }
+  const profile = { profileId: 'code-profile', name: 'Repository work' }
   const select = field<HTMLSelectElement>(zh.paseoProfile)
   expect(select.querySelector<HTMLOptionElement>('[value="review-profile"]')?.disabled).toBe(true)
   expect(select.textContent).toContain('codex · worker-model · full-access · high')

@@ -84,9 +84,14 @@ export const RuleSchema = z.object({ id: RuleIdSchema, name: z.string().trim().m
   instruction: z.string().trim().min(1).max(LIMITS.ruleInstruction) }).strict()
 export type Rule = z.infer<typeof RuleSchema>
 const profileValue = z.string().refine(value => value.trim().length > 0)
+const profileRefFields = { profileId: profileValue, name: profileValue }
+/** A saved role selection: the Paseo Profile to use, resolved to launch parameters when a session is created.
+ *  Legacy full launch snapshots are accepted and reduced to this identity. */
+export const ProfileRefSchema = z.object(profileRefFields).passthrough()
+  .transform(({ profileId, name }) => ({ profileId, name }))
+export type ProfileRef = z.infer<typeof ProfileRefSchema>
 export const RoleModelSchema = z.object({
-  profileId: profileValue,
-  name: profileValue,
+  ...profileRefFields,
   provider: profileValue,
   model: profileValue.optional(),
   modeId: profileValue.optional(),
@@ -108,13 +113,13 @@ export const PolicyConfigSchema = z.object({
 export const EvalConfigSchema = z.object({
   mode: z.enum(['off', 'observe', 'auto']).default('observe'),
   timeoutSeconds: z.number().int().min(LIMITS.evalTimeoutSeconds.min).max(LIMITS.evalTimeoutSeconds.max).default(120),
-  model: RoleModelSchema.nullable().default(null),
+  model: ProfileRefSchema.nullable().default(null),
 }).strict()
 const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
 /** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
 export const ExecutorConfigSchema = z.object({
-  model: RoleModelSchema.nullable().default(null),
+  model: ProfileRefSchema.nullable().default(null),
   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
   prepare: z.string().max(LIMITS.prepareCommand).default(''),

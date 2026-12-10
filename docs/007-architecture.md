@@ -314,7 +314,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/report-attachments.ts` | Sandbox and batch validation for worker screenshots, plus path-free report image projections |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
-| `src/app/role-models.ts` | Resolves a selected Paseo Agent Profile from the running daemon before saving it |
+| `src/app/role-models.ts` | Resolves a selected Paseo Agent Profile from the running daemon, whose saved identity is resolved again at session creation |
 | `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
 | `src/app/sessions.ts` | Sessions |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
@@ -712,7 +712,7 @@ Most built-in instructions live in `prompts/*.md`, with one sentence per line jo
 
 The standalone service acquires one exclusive state-directory lock before opening either database or settings. `src/server/deployment.ts` persists the three machine limits with optimistic revisions; Runtime and the HTTP host read the same machine getters. The authenticated dashboard edits Sources, policy, execution, prompts and skills through the existing business API. Account changes request an application restart without changing the shared daemon.
 
-The panel reads Profiles through `GET models`. Each changed Profile is resolved against the live daemon and saved with its launch fields. The application gates startup on both roles. A worker keeps its launch Profile. To change the main Profile, the runtime stages the replacement at idle and switches the binding after Paseo confirms creation. It then cancels and archives the previous conversation. A failed replacement leaves the previous binding in place and appears in runtime health.
+The panel reads Profiles through `GET models`. A changed Profile is validated against the live daemon, but settings keep only its Profile ID and name. New sessions resolve that identity to the Profile's current launch fields; the runtime caches the resolution for up to 30 minutes. The application gates startup on both roles. A worker keeps its resolved launch Profile for the life of its session. To change the main Profile, the runtime stages the replacement at idle and switches the binding after Paseo confirms creation. It then cancels and archives the previous conversation. A failed replacement leaves the previous binding in place and appears in runtime health.
 
 The runtime hydrates the session and registers its tools before asking Paseo to create the agent. The creation prompt includes the current instructions and the CLI tool list. The agent receives the instance's Git and forge CLI settings, `SUPERAGENT_CONTROL_FILE` and a `PATH` prefix pointing at its `superagent-tool` executable. The CLI reads the bearer capability from that file and calls `POST /tools` or `POST /tool`. Cancellation aborts the tool requests for the session.
 

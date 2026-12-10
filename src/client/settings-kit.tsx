@@ -68,8 +68,9 @@ function SwitchRow({ label, hint, checked,
       label={label} />
   </div>
 }
-type RoleModel = Settings['eval']['model']
-export function ProfileField({ id, value, onChange }: { id: string; value: RoleModel; onChange: (next: RoleModel) => void }) {
+type ProfileSelection = NonNullable<Settings['eval']['model']>
+type CatalogProfile = ApiResponse<'GET models'>['profiles'][number]
+export function ProfileField({ id, value, onChange }: { id: string; value: ProfileSelection | null; onChange: (next: ProfileSelection) => void }) {
   const { t, call } = usePanel()
   const [catalog, setCatalog] = useState<ApiResponse<'GET models'>>()
   const [error, setError] = useState<string>()
@@ -82,7 +83,7 @@ export function ProfileField({ id, value, onChange }: { id: string; value: RoleM
   const profiles = catalog?.profiles ?? []
   const current = profiles.find(profile => profile.profileId === value?.profileId)
   const available = profiles.some(profile => profile.available)
-  const details = (profile: NonNullable<RoleModel>) =>
+  const details = (profile: CatalogProfile) =>
     [profile.provider, profile.model, profile.modeId, profile.thinkingOptionId].filter(Boolean).join(' · ')
 
   return <div className="dt-model">
@@ -90,8 +91,7 @@ export function ProfileField({ id, value, onChange }: { id: string; value: RoleM
     <select id={id} className="dt-select" value={value?.profileId ?? ''} disabled={!available} onChange={event => {
       const profile = profiles.find(item => item.profileId === event.target.value && item.available)
       if (profile) {
-        const { available: _available, ...selection } = profile
-        onChange(selection)
+        onChange({ profileId: profile.profileId, name: profile.name })
       }
     }}>
       <option value="" disabled>{t('chooseProfile')}</option>
@@ -100,7 +100,7 @@ export function ProfileField({ id, value, onChange }: { id: string; value: RoleM
         {profile.name} · {details(profile)}{!profile.available && (' · ' + t('profileUnavailable'))}
       </option>)}
     </select>
-    {value && <Hint>{details(value)}</Hint>}
+    {value && <Hint>{current ? details(current) : value.name}</Hint>}
     {error && <p className="dt-error">{t('profileCatalogError', { error })}</p>}
     {catalog && catalog.failures.length > 0 && <p className="dt-error">{t('profileCatalogUnavailable')}</p>}
     {catalog && !catalog.failures.length && !available && <Hint>{t(profiles.length ? 'noAvailableProfiles' : 'noProfiles')}</Hint>}

@@ -28,6 +28,15 @@ const unaddressed = (overrides: Partial<Trigger> = {}): Trigger => { const { add
 const github = (login: string, addressed?: 'mention'): Trigger => ({ id: 'g', source: 'github', threads: [{ source: 'github', id: '1' }], actor: { source: 'github', id: login }, human: true, at: '', text: 'x', ...addressed ? { addressed } : {}, meta: { number: 1, isPr: true } })
 const ticket = { id: 'ticket', ended: { at: '', by: 'executor', reason: 'closed', outcome: 'closed' } } as Ticket
 
+describe('role selection', () => {
+  it('stores only the Paseo Profile identity and drops copied launch parameters', () => {
+    const settings = SettingsSchema.parse({ eval: { model: { profileId: 'p', name: 'Profile', provider: 'codex', model: 'old', modeId: 'auto' } },
+      executor: { model: { profileId: 'w', name: 'Worker', provider: 'pi', thinkingOptionId: 'high' } } })
+    expect(settings.eval.model).toEqual({ profileId: 'p', name: 'Profile' })
+    expect(settings.executor.model).toEqual({ profileId: 'w', name: 'Worker' })
+  })
+})
+
 describe('source scope', () => {
   it('listens to configured chats, reads every message only where configured, and follows the direct-message switch', () => {
     expect(sources.scope(feishu())).toEqual({ listened: true, observed: false, row: CHAT })

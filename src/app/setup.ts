@@ -69,8 +69,7 @@ export class Setup {
       for (const role of pendingSeeds) {
         const profile = catalog.profiles.find(item => item.profileId === seeds[role] && item.available)
         if (!profile) continue
-        const { available: _available, ...model } = profile
-        settings = store.saveSettings({ ...settings, [role]: { ...settings[role], model } },
+        settings = store.saveSettings({ ...settings, [role]: { ...settings[role], model: { profileId: profile.profileId, name: profile.name } } },
           { source: 'internal', block: role, policyVersion: policyVersion(settings), policyChanged: false, notified: [] })
       }
     }

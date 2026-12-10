@@ -22,6 +22,8 @@ import { deferred, track } from './fixtures/async.ts'
 import { assessorProfile, executorProfile, TestDaemon } from './fixtures/paseo-runtime.ts'
 import { testDeployment } from './fixtures/deployment.ts'
 
+const assessorRef = { profileId: assessorProfile.profileId, name: assessorProfile.name }
+const executorRef = { profileId: executorProfile.profileId, name: executorProfile.name }
 const password = randomBytes(32).toString('base64url')
 let root = ''
 const servers = new Set<Server>()
@@ -351,16 +353,16 @@ describe('standalone startup', () => {
         expect(app.runtime.setupProblem).toMatchObject({ code: 'executorProfileUnset' })
         expect((await api('models')).status).toBe(200)
       })
-      expect(app.runtime.store.settings().eval.model).toEqual(assessorProfile)
+      expect(app.runtime.store.settings().eval.model).toEqual(assessorRef)
       expect(daemon.creates).toHaveLength(0)
       const execution = await api('settings/executor', { revision: 0, value: { model: executorProfile } })
       expect(execution.status).toBe(200)
       await vi.waitFor(() => expect(app.runtime.health.runtime).toMatchObject({ state: 'ready' }))
-      expect(app.runtime.store.settings().executor.model).toEqual(executorProfile)
+      expect(app.runtime.store.settings().executor.model).toEqual(executorRef)
       expect(daemon.creates).toMatchObject([{ provider: assessorProfile.provider, model: assessorProfile.model }])
     } finally { await app.stop() }
     const persisted = new Store(join(stateDir, 'orchestrator.sqlite'))
-    try { expect(persisted.settings()).toMatchObject({ eval: { model: assessorProfile }, executor: { model: executorProfile } }) }
+    try { expect(persisted.settings()).toMatchObject({ eval: { model: assessorRef }, executor: { model: executorRef } }) }
     finally { persisted.close() }
   })
 
@@ -373,12 +375,12 @@ describe('standalone startup', () => {
     const first = await start(assessorProfile.profileId, executorProfile.profileId)
     try {
       expect(first.runtime.health.runtime).toMatchObject({ state: 'ready' })
-      expect(first.runtime.store.settings()).toMatchObject({ eval: { model: assessorProfile }, executor: { model: executorProfile } })
+      expect(first.runtime.store.settings()).toMatchObject({ eval: { model: assessorRef }, executor: { model: executorRef } })
     } finally { await first.stop() }
     const second = await start(executorProfile.profileId, assessorProfile.profileId)
     try {
       expect(second.runtime.health.runtime).toMatchObject({ state: 'ready' })
-      expect(second.runtime.store.settings()).toMatchObject({ eval: { model: assessorProfile }, executor: { model: executorProfile } })
+      expect(second.runtime.store.settings()).toMatchObject({ eval: { model: assessorRef }, executor: { model: executorRef } })
       expect(daemon.creates).toHaveLength(1)
     } finally { await second.stop() }
   })

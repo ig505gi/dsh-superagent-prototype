@@ -162,8 +162,11 @@ export class Settings {
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
     if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
-      try { parsed = { ...candidate[block === 'eval' ? 'eval' : 'executor'], model: await resolveRoleModel(this.host.context, model.profileId) } }
-      catch (error) { throw new UserError('profileUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
+      try {
+        const profile = await resolveRoleModel(this.host.context, model.profileId)
+        parsed = { ...candidate[block === 'eval' ? 'eval' : 'executor'], model: { profileId: profile.profileId, name: profile.name } }
+        this.host.context.runtime?.invalidateProfile(profile.profileId)
+      } catch (error) { throw new UserError('profileUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
     }
     rules.guard?.(current, candidate, origin)
     if (setupChanged(current, candidate)) await this.host.setup.checkAccounts(block, candidate)

@@ -17,7 +17,7 @@ import { workerBin } from '../infra/environment.ts'
 import { realpathWithin, realpathWithinSync } from '../infra/paths.ts'
 import { retireOwned } from '../infra/retention.ts'
 import { INLINE_IMAGE_LIMITS } from '../infra/image.ts'
-import { policyVersion, RoleModelSchema, settingsPolicy, type RoleModel } from '../policy.ts'
+import { policyVersion, RoleModelSchema, settingsPolicy, type ProfileRef, type RoleModel } from '../policy.ts'
 import { paseoNotification, PASEO_AGENT_ID } from '../sources/paseo-channel.ts'
 import type { OutboundMessage } from '../core/index.ts'
 import type { Health } from '../sources/host.ts'
@@ -33,6 +33,8 @@ import { managedToolDefinitions, executeManagedTool, controlToolNames } from './
 import type { Agent, ModelCatalog, ModelSelection, SessionController, SessionEvent, UserMessage } from './types.ts'
 
 const at = (): string => new Date().toISOString()
+/** How long a resolved Paseo Profile may be reused when creating a session. */
+const PROFILE_CACHE_MS = 30 * 60 * 1000
 const acceptsTurn = (status: string): boolean => status === 'idle' || status === 'error'
 type DaemonClient = ReturnType<typeof createHostClient>
 type AgentSnapshotPayload = Awaited<ReturnType<DaemonClient['createAgent']>>
@@ -86,6 +88,7 @@ export class PaseoRuntime {
   private readonly childrenClosing = new Set<string>()
   private readonly stoppingChildren = new Map<string, Promise<void>>()
   private readonly failingChildren = new Map<string, Promise<void>>()
+  private readonly profileCache = new Map<string, { at: number; profile: RoleModel }>()
   private mainProblem?: Pick<Health, 'detail' | 'at'>
   private readonly archiveFailures = new Set<string>()
   private callbacksReady = false
@@ -280,16 +283,31 @@ export class PaseoRuntime {
     const role = parent ? 'worker' : preset === 'dsh-superagent-router' ? 'orchestrator' : 'worker'
     const ticketId = parent?.ticketId ?? (id.startsWith('worker-') ? id.slice(7) : undefined)
     const assignmentId = ticketId ? latestAssignment(this.host.store.tickets.get(ticketId)!)?.id : undefined
-    const selection = profile ?? parent?.profile ?? this.roleProfile(role)
+    const selection = profile ?? parent?.profile ?? await this.roleProfile(role)
     const binding = this.reserveBinding({ id, cwd: role === 'orchestrator' ? this.config.paseo.main.cwd ?? directory : directory,
       role, ticketId, assignmentId, generation: parent?.generation ?? 1, parent: parent?.id }, selection)
     return this.ensure(binding)
   }
-  private roleProfile(role: Binding['role']): RoleModel {
+  /** Invalidate resolved launch parameters after a Profile is selected or its settings change. */
+  invalidateProfile(profileId?: string): void {
+    if (profileId) this.profileCache.delete(profileId)
+    else this.profileCache.clear()
+  }
+  private async launchProfile(profileId: string): Promise<RoleModel> {
+    const cached = this.profileCache.get(profileId)
+    if (cached && Date.now() - cached.at < PROFILE_CACHE_MS) return cached.profile
+    const profile = await resolveRoleModel(this.context, profileId)
+    this.profileCache.set(profileId, { at: Date.now(), profile })
+    return profile
+  }
+  private roleRef(role: Binding['role']): ProfileRef {
     const settings = this.host.store.settings()
     const profile = (role === 'orchestrator' ? settings.eval : settings.executor).model
     if (!profile) throw new Error('Select a Paseo Agent Profile for this role in Settings')
     return profile
+  }
+  private roleProfile(role: Binding['role']): Promise<RoleModel> {
+    return this.launchProfile(this.roleRef(role).profileId)
   }
   private reserveBinding(base: Pick<Binding, 'id' | 'cwd' | 'role' | 'ticketId' | 'assignmentId' | 'generation' | 'parent'>,
     profile: RoleModel, kind: 'binding' | 'replacement' = 'binding'): Binding {
@@ -356,9 +374,9 @@ export class PaseoRuntime {
       }
     }
 
-    const selection = this.replacementProfile(binding)
+    const selected = this.replacementProfile(binding)
     let replacement = this.state.get('replacement', binding.id)
-    if (replacement && (!selection || this.replacementProfile(replacement))) {
+    if (replacement && (!selected || this.replacementProfile(replacement))) {
       this.capabilities.delete(replacement.capabilityHash)
       const discarded = replacement
       this.state.atomic(() => {
@@ -367,8 +385,8 @@ export class PaseoRuntime {
       })
       replacement = undefined
     }
-    if (selection && canSwitch && this.canReplace(binding)) {
-      const launch = await this.switchProfile(binding, selection, agent, replacement, snapshot)
+    if (selected && canSwitch && this.canReplace(binding)) {
+      const launch = await this.switchProfile(binding, selected, agent, replacement, snapshot)
       if (launch) {
         binding = launch.binding
         snapshot = launch.snapshot
@@ -395,18 +413,20 @@ export class PaseoRuntime {
     await this.archiveRetirements(binding.id)
     return agent
   }
-  private async switchProfile(binding: Binding, selection: RoleModel, agent: ManagedAgent, pending?: Binding, original?: AgentSnapshotPayload) {
+  private async switchProfile(binding: Binding, selection: ProfileRef, agent: ManagedAgent, pending?: Binding, original?: AgentSnapshotPayload) {
     this.rotating.add(binding.id)
-    const replacement = pending ?? this.reserveBinding({ id: binding.id, cwd: binding.cwd, role: binding.role, ticketId: binding.ticketId,
-      parent: binding.parent, assignmentId: binding.assignmentId, generation: binding.generation }, selection, 'replacement')
-    let snapshot: AgentSnapshotPayload
+    let created: { replacement: Binding; snapshot: AgentSnapshotPayload }
     try {
-      snapshot = await this.launchRemote(replacement, 'replacement', original?.title ?? undefined)
+      const profile = pending?.profile ?? await this.launchProfile(selection.profileId)
+      const replacement = pending ?? this.reserveBinding({ id: binding.id, cwd: binding.cwd, role: binding.role, ticketId: binding.ticketId,
+        parent: binding.parent, assignmentId: binding.assignmentId, generation: binding.generation }, profile, 'replacement')
+      created = { replacement, snapshot: await this.launchRemote(replacement, 'replacement', original?.title ?? undefined) }
     } catch (error) {
       if (!original || original.status === 'closed' || binding.role !== 'orchestrator') throw error
       // Settings reports the failed selection while the working session stays bound.
       return
     }
+    const { replacement, snapshot } = created
     if (this.host.lifetime.aborted || this.replacementProfile(replacement)) return
     if (original) {
       // A turn started directly in Paseo while creation was in flight still belongs to the old session.
@@ -456,10 +476,10 @@ export class PaseoRuntime {
       throw error
     }
   }
-  private replacementProfile(binding: Binding): RoleModel | undefined {
+  private replacementProfile(binding: Binding): ProfileRef | undefined {
     if (binding.role === 'worker' && binding.profile) return
-    const selected = this.roleProfile(binding.role)
-    if (!binding.profile || selected.profileId !== binding.profile.profileId || !isDeepStrictEqual(launchConfig(selected), launchConfig(binding.profile))) return selected
+    const selected = this.roleRef(binding.role)
+    if (!binding.profile || selected.profileId !== binding.profile.profileId) return selected
   }
   private canReplace(binding: Binding): boolean {
     return !this.submitting.has(binding.id) && !this.cancelling.has(binding.id) && !this.rotating.has(binding.id)
@@ -1318,7 +1338,7 @@ export class PaseoRuntime {
   }
   async createChild(parent: Binding, input: { prompt: string; name?: string; profileId?: string }, signal?: AbortSignal): Promise<unknown> {
     this.assertBinding(this.binding(parent.id))
-    const profile = input.profileId ? await resolveRoleModel(this.context, input.profileId) : undefined
+    const profile = input.profileId ? await this.launchProfile(input.profileId) : undefined
     signal?.throwIfAborted()
     this.assertBinding(parent)
     const id = `child-${randomUUID()}`, execution: OwnedExecution = { id: randomUUID(), owner: parent.id, kind: 'child', assignmentId: parent.assignmentId,
