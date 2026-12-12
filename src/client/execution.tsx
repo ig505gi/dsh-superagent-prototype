@@ -78,8 +78,10 @@ export function ExecutionSettings() {
   // Keep raw user text (such as separators between blocked commands) in the draft and parse only on save.
   const executor = blocks.executor.value
   const saved = { ...executor, maxWorkers: String(executor.maxWorkers), blockedCommands: executor.blockedCommands.join(' ') }
+  // Older executor drafts lack investigationModel. Keep the default and its key position consistent for draft comparison.
+  const normalize = ({ investigationModel, ...value }: typeof saved) => ({ ...value, investigationModel: investigationModel ?? null })
   const draft = useBlockDraft('executor', saved, blocks.executor.revision,
-    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }))
+    value => ({ ...value, maxWorkers: numberOf(value.maxWorkers), blockedCommands: value.blockedCommands.split(/[\s,]+/).filter(Boolean) }), normalize)
   const value = draft.value
   const edit = (next: Partial<typeof value>) => draft.edit({ ...value, ...next })
   const prepare = useRef<HTMLTextAreaElement>(null)
@@ -96,6 +98,9 @@ export function ExecutionSettings() {
           <h2 className="dt-block-title">{t('term.executor')}<InfoTip text={t('executorIntro')} /></h2>
           <Section title={t('executorProfile')} hint={t('executorProfileHint')}><ProfileField id="dt-worker-profile" value={value.model}
             onChange={model => edit({ model })} /></Section>
+          <Section title={t('investigationProfile')} hint={t('investigationProfileHint')}><ProfileField id="dt-investigation-profile"
+            value={value.investigationModel} defaultLabel={t('investigationProfileDefault')} ariaLabel={t('investigationProfile')}
+            onChange={investigationModel => edit({ investigationModel })} /></Section>
           <Field label={t('maxWorkers')} hint={t('maxWorkersHint')}>
             <Input type="number" min={LIMITS.maxWorkers.min} max={LIMITS.maxWorkers.max} required value={value.maxWorkers}
               onChange={event => edit({ maxWorkers: event.target.value })} />

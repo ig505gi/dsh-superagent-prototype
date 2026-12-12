@@ -30,11 +30,12 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     {children}
   </SettingsContext.Provider>
 }
-export function useBlockDraft<V>(block: string, saved: V, revision: number, toValue: (draft: V) => unknown = draft => draft) {
+export function useBlockDraft<V>(block: string, saved: V, revision: number, toValue: (draft: V) => unknown = draft => draft,
+  normalize: (draft: V) => V = draft => draft) {
   const { t, call, notify } = usePanel()
   const { state } = usePanelData()
   const { reload } = useSettings()
-  return useDraft({ key: `dsh-superagent/draft/${state?.masterId ?? ''}/${block}`, saved, revision, reload, save: async (value, from) => {
+  return useDraft({ key: `dsh-superagent/draft/${state?.masterId ?? ''}/${block}`, saved, revision, reload, normalize, save: async (value, from) => {
     const result = await call('PUT settings/:block', { block, body: { value: toValue(value), revision: from } })
     notify(t(result.restarting ? 'savedRestarting' : 'saved'))
     return result
@@ -70,7 +71,9 @@ function SwitchRow({ label, hint, checked,
 }
 type ProfileSelection = NonNullable<Settings['eval']['model']>
 type CatalogProfile = ApiResponse<'GET models'>['profiles'][number]
-export function ProfileField({ id, value, onChange }: { id: string; value: ProfileSelection | null; onChange: (next: ProfileSelection) => void }) {
+export function ProfileField({ id, value, onChange, defaultLabel, ariaLabel }: {
+  id: string; value: ProfileSelection | null; onChange: (next: ProfileSelection | null) => void; defaultLabel?: string; ariaLabel?: string
+}) {
   const { t, call } = usePanel()
   const [catalog, setCatalog] = useState<ApiResponse<'GET models'>>()
   const [error, setError] = useState<string>()
@@ -88,13 +91,14 @@ export function ProfileField({ id, value, onChange }: { id: string; value: Profi
 
   return <div className="dt-model">
     <label htmlFor={id}>{t('paseoProfile')}</label>
-    <select id={id} className="dt-select" value={value?.profileId ?? ''} disabled={!available} onChange={event => {
+    <select id={id} className="dt-select" aria-label={ariaLabel} value={value?.profileId ?? ''} disabled={!available && defaultLabel === undefined} onChange={event => {
+      if (defaultLabel !== undefined && event.target.value === '') { onChange(null); return }
       const profile = profiles.find(item => item.profileId === event.target.value && item.available)
       if (profile) {
         onChange({ profileId: profile.profileId, name: profile.name })
       }
     }}>
-      <option value="" disabled>{t('chooseProfile')}</option>
+      <option value="" disabled={defaultLabel === undefined}>{defaultLabel ?? t('chooseProfile')}</option>
       {value && !current && <option value={value.profileId} disabled>{value.name} · {t('profileUnavailable')}</option>}
       {profiles.map(profile => <option key={profile.profileId} value={profile.profileId} disabled={!profile.available}>
         {profile.name} · {details(profile)}{!profile.available && (' · ' + t('profileUnavailable'))}

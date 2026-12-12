@@ -10,7 +10,7 @@ function setup(waitForChildren: (agent: Agent) => Promise<boolean>, drainChildre
   const jobs = jobRegistry()
   const agent = { id: 'worker-t1', status: 'idle', whenIdle: async () => {}, inbox: { nextTurn: [], nextStep: [] }, cancel: vi.fn() } as unknown as
     Agent & { status: string; cancel: ReturnType<typeof vi.fn> }
-  const subagents = { waitForChildren: vi.fn(waitForChildren), listChildren: async () => [{ id: 'child-1' }], drainChildren: vi.fn(drainChildren) }
+  const subagents = { waitForChildren: vi.fn(waitForChildren), listChildren: async (): Promise<{ id: string; live?: boolean }[]> => [{ id: 'child-1' }], drainChildren: vi.fn(drainChildren) }
   const services: Record<string, unknown> = { jobs: jobs.service, subagents }
   const ctx = { get: (name: string) => services[name], agents: { get: () => agent } } as unknown as Context
   return { ctx, agent, jobs, subagents }
@@ -74,4 +74,13 @@ it('gives up a release of subagents that does not end within 10 seconds, and can
     await stopping
   } finally { vi.useRealTimers() }
   expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+})
+
+it('drains a child identified as live by the durable catalog even without a loaded agent', async () => {
+  const { ctx, agent, subagents } = setup(async () => false)
+  vi.spyOn(subagents, 'listChildren').mockResolvedValue([{ id: 'unloaded', live: true }, { id: 'closed', live: false }])
+  vi.spyOn(ctx.agents, 'get').mockReturnValue(undefined)
+  await stopSubagents(ctx, agent, true)
+  expect(subagents.drainChildren).toHaveBeenCalledWith(agent, ['unloaded'])
+  expect(agent.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
 })

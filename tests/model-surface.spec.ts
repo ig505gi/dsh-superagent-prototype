@@ -8,7 +8,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
-import type { UserMessage } from '../src/runtime/types.ts'
+import type { SessionController, UserMessage } from '../src/runtime/types.ts'
 import { latestAssignment } from '../src/core/index.ts'
 import { promptParts } from '../src/app/prompts.ts'
 import { RESOURCES } from '../src/app/resources.ts'
@@ -102,7 +102,7 @@ async function start() {
   const sections = new Map<string, Section>()
   const skills = new Map<string, Skill[]>()
   const inputs: { sessionId: string; text: string }[] = []
-  const create = async ({ sessionId }: { sessionId: string }) => {
+  const create = async ({ sessionId }: Parameters<SessionController['create']>[0]) => {
     if (agents.has(sessionId)) return
     const agentCtx = new Context()
     const own = new Map<string, Tool>(), registered: Skill[] = []

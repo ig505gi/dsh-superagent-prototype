@@ -5,7 +5,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { addAbortListener } from 'node:events'
 import { accessSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { delimiter, dirname, join } from 'node:path'
+import { delimiter, dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual } from 'node:util'
 import { isAttachmentId, isImageMediaType, latestAssignment, liveTicket, key } from '../core/index.ts'
@@ -33,7 +33,7 @@ import { managedToolDefinitions, executeManagedTool, controlToolNames } from './
 import type { Agent, ModelCatalog, ModelSelection, SessionController, SessionEvent, UserMessage } from './types.ts'
 
 const at = (): string => new Date().toISOString()
-/** How long a resolved Paseo Profile may be reused when creating a session. */
+/** How long launch parameters may be reused for a Profile that is still available. */
 const PROFILE_CACHE_MS = 30 * 60 * 1000
 const acceptsTurn = (status: string): boolean => status === 'idle' || status === 'error'
 type DaemonClient = ReturnType<typeof createHostClient>
@@ -46,6 +46,8 @@ type TurnEvidence = 'input' | 'tool' | 'reply'
 type DeliveryHistory = { held: Set<string>; ambiguous: Set<string>; turns: Map<string, TurnEvidence>; epoch?: string; snapshot?: AgentSnapshotPayload }
 const legacyRecoveryPrompt = 'Continue the previously delivered application input that has not yet been consumed. Do not repeat completed work.'
 const recoveryPrompt = 'Continue the previously delivered application input that was interrupted. Do not repeat completed work.'
+const expiredWorkspaceReceipt = 'Previously created workspace no longer exists'
+const expiredAgentReceipt = 'Previously created agent no longer exists'
 const recoveryBody = (id: string, body: string): boolean =>
   body === legacyRecoveryPrompt || body === deliveryBody(id, legacyRecoveryPrompt) || body === deliveryBody(id, recoveryPrompt)
 const messageBody = (message: UserMessage): string =>
@@ -89,6 +91,7 @@ export class PaseoRuntime {
   private readonly stoppingChildren = new Map<string, Promise<void>>()
   private readonly failingChildren = new Map<string, Promise<void>>()
   private readonly profileCache = new Map<string, { at: number; profile: RoleModel }>()
+  private profileCacheGeneration = 0
   private mainProblem?: Pick<Health, 'detail' | 'at'>
   private readonly archiveFailures = new Set<string>()
   private callbacksReady = false
@@ -109,14 +112,20 @@ export class PaseoRuntime {
         const binding = this.state.get('binding', id)
         return binding && !binding.closed ? { agent: await this.ensure(binding) } : { error: { code: 'session/not-found' } }
       },
-      create: async ({ sessionId, workspaceId, agentPreset }) => { await this.create(sessionId, workspaceId, agentPreset) },
+      create: async ({ sessionId, workspaceId, agentPreset, profileId }) => { await this.create(sessionId, workspaceId, agentPreset, { profileId }) },
       rename: async ({ sessionId, title }) => {
         const binding = this.binding(sessionId)
         const name = this.sessionTitle(binding, title)
         await this.client.updateAgent(binding.agentId, { name })
         await this.nameWorkspace(binding, binding.workspaceId, name)
       },
-      inspect: async id => { await this.syncTimeline(this.binding(id)); return { events: this.agent(id).session.snapshotEvents() } },
+      inspect: async id => {
+        const binding = this.binding(id)
+        if (this.config.paseo.projectId && !this.context.agents.has(id) && this.inactiveTicket(binding)) {
+          return { events: this.state.list('event', id).map(({ owner: _owner, ...event }) => event) }
+        }
+        await this.syncTimeline(binding); return { events: this.agent(id).session.snapshotEvents() }
+      },
       modelCatalog: () => this.modelCatalog(),
     }
     ctx.reflect.provide('sessionController', controller)
@@ -165,7 +174,7 @@ export class PaseoRuntime {
     this.jobs = new ShellJobs(this.state, config.stateDir, job => this.jobEnded(job))
     ctx.reflect.provide('jobs', this.jobs)
     ctx.reflect.provide('subagents', {
-      listChildren: async (parent: string) => this.state.list('binding').filter(child => child.parent === parent).map(child => ({ id: child.id })),
+      listChildren: async (parent: string) => this.state.list('binding').filter(child => child.parent === parent).map(child => ({ id: child.id, live: !child.closed })),
       waitForChildren: async (parent: Agent) => {
         const live = this.children(parent.id).filter(child => this.childBusy(child.id))
         await Promise.all(live.map(child => new Promise<void>(resolve => {
@@ -276,29 +285,47 @@ export class PaseoRuntime {
       return directory
     } catch { return }
   }
-  private async create(id: string, directory: string, preset: string, parent?: Binding, profile?: RoleModel): Promise<ManagedAgent> {
+  private async create(id: string, directory: string, preset: string,
+    { parent, profile, profileId }: { parent?: Binding; profile?: RoleModel; profileId?: string } = {}): Promise<ManagedAgent> {
     await this.ready
     if (parent) this.assertBinding(parent)
     const existing = this.state.get('binding', id); if (existing) return this.ensure(existing)
     const role = parent ? 'worker' : preset === 'dsh-superagent-router' ? 'orchestrator' : 'worker'
     const ticketId = parent?.ticketId ?? (id.startsWith('worker-') ? id.slice(7) : undefined)
-    const assignmentId = ticketId ? latestAssignment(this.host.store.tickets.get(ticketId)!)?.id : undefined
-    const selection = profile ?? parent?.profile ?? await this.roleProfile(role)
+    const ticket = ticketId ? this.host.store.tickets.get(ticketId) : undefined
+    const assignmentId = ticketId ? latestAssignment(ticket!)?.id : undefined
+    const frozen = !parent && ticket?.execution?.profile?.profileId === profileId ? ticket?.execution?.profile : undefined
+    const resolvedProfile = profile ?? (profileId === undefined ? undefined : await this.launchProfile(frozen ?? profileId, !!frozen))
+    const selection = resolvedProfile ?? parent?.profile ?? await this.roleProfile(role)
+    if (parent) this.assertBinding(parent)
+    const reserved = this.state.get('binding', id); if (reserved) return this.ensure(reserved)
     const binding = this.reserveBinding({ id, cwd: role === 'orchestrator' ? this.config.paseo.main.cwd ?? directory : directory,
-      role, ticketId, assignmentId, generation: parent?.generation ?? 1, parent: parent?.id }, selection)
+      role, ticketId, assignmentId, generation: parent?.generation ?? 1, parent: parent?.id,
+      workspaceId: parent?.workspaceId, projectId: parent?.projectId }, selection)
     return this.ensure(binding)
   }
   /** Invalidate resolved launch parameters after a Profile is selected or its settings change. */
   invalidateProfile(profileId?: string): void {
+    this.profileCacheGeneration++
     if (profileId) this.profileCache.delete(profileId)
     else this.profileCache.clear()
   }
-  private async launchProfile(profileId: string): Promise<RoleModel> {
-    const cached = this.profileCache.get(profileId)
-    if (cached && Date.now() - cached.at < PROFILE_CACHE_MS) return cached.profile
-    const profile = await resolveRoleModel(this.context, profileId)
-    this.profileCache.set(profileId, { at: Date.now(), profile })
-    return profile
+  private async launchProfile(selection: ProfileRef | string, frozen = false): Promise<RoleModel> {
+    const profileId = typeof selection === 'string' ? selection : selection.profileId
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const generation = this.profileCacheGeneration
+      const requested = typeof selection === 'string' ? this.profileCache.get(profileId)?.profile ?? selection : selection
+      // A warm launch cache still needs a live availability check before creating a conversation.
+      const result = await resolveRoleModel(this.context, requested, frozen).then(profile => ({ profile }), (error: unknown) => ({ error }))
+      if (generation !== this.profileCacheGeneration) continue
+      if ('error' in result) throw result.error
+      const { profile } = result
+      const cached = this.profileCache.get(profileId)
+      if (cached && Date.now() - cached.at < PROFILE_CACHE_MS && cached.profile.provider === profile.provider) return cached.profile
+      this.profileCache.set(profileId, { at: Date.now(), profile })
+      return profile
+    }
+    throw new Error(`The Paseo Profile catalog changed during launch of "${profileId}". Retry after Profile settings stabilize.`)
   }
   private roleRef(role: Binding['role']): ProfileRef {
     const settings = this.host.store.settings()
@@ -307,9 +334,9 @@ export class PaseoRuntime {
     return profile
   }
   private roleProfile(role: Binding['role']): Promise<RoleModel> {
-    return this.launchProfile(this.roleRef(role).profileId)
+    return this.launchProfile(this.roleRef(role))
   }
-  private reserveBinding(base: Pick<Binding, 'id' | 'cwd' | 'role' | 'ticketId' | 'assignmentId' | 'generation' | 'parent'>,
+  private reserveBinding(base: Pick<Binding, 'id' | 'cwd' | 'role' | 'ticketId' | 'assignmentId' | 'generation' | 'parent' | 'workspaceId' | 'projectId'>,
     profile: RoleModel, kind: 'binding' | 'replacement' = 'binding'): Binding {
     const agentId = randomUUID(), capability = randomBytes(32).toString('hex')
     const file = join(this.config.stateDir, 'bindings', agentId, 'control.json')
@@ -349,21 +376,44 @@ export class PaseoRuntime {
     if (binding.identityError) throw new Error('The original Paseo conversation identity requires operator repair')
     binding = this.refreshGeneration(binding)
     if (binding.serverId && this.serverId && binding.serverId !== this.serverId) throw new Error('The persisted conversation belongs to a different Paseo server')
+    // A failed fetch is inconclusive. Only a successful response with no agent establishes absence.
+    let snapshot = binding.createdRemote ? (await this.client.fetchAgent(binding.agentId))?.agent : undefined
+    if (!binding.createdRemote && binding.parent && binding.contextRevision
+      && await this.closeUnavailableChild(binding, (await this.client.fetchAgent(binding.agentId))?.agent)) {
+      throw new Error('The owned Paseo child conversation is closed')
+    }
     const agent = await this.hydrate(binding)
-    let snapshot: AgentSnapshotPayload | undefined
     let canSwitch = !binding.createdRemote
+    let recoverWorker = false
     if (binding.createdRemote) {
       const canReplaceUnavailable = binding.role === 'orchestrator' && !!this.replacementProfile(binding) && this.canReplace(binding)
         && (acceptsTurn(binding.status) || binding.status === 'closed')
-      snapshot = await this.client.fetchAgent(binding.agentId).then(result => result?.agent, (error: unknown) => {
-        if (!canReplaceUnavailable) throw error
-        return undefined
-      })
-      if (snapshot) {
-        if (changedIdentity(binding, snapshot) || snapshot.id !== binding.agentId) {
-          if (snapshot.id === binding.agentId) this.acceptSnapshot(binding.id, snapshot)
-          throw new Error('The original Paseo conversation identity changed')
+      if (snapshot && (changedIdentity(binding, snapshot) || snapshot.id !== binding.agentId)) {
+        if (snapshot.id === binding.agentId) this.acceptSnapshot(binding.id, snapshot)
+        throw new Error('The original Paseo conversation identity changed')
+      }
+      if (await this.closeUnavailableChild(binding, snapshot)) throw new Error('The owned Paseo child conversation is closed')
+      const unavailable = !snapshot || !snapshot.activeTurn && (!!snapshot.archivedAt || snapshot.status === 'closed')
+      const projectId = this.config.paseo.projectId
+      if (projectId && binding.role === 'orchestrator' && binding.projectId === projectId && unavailable) {
+        await this.requireActiveProject(projectId, binding.role)
+      }
+      // An explicitly unavailable worker can be rebuilt in the configured project when its ticket is live.
+      // Transport failures above still propagate; they provide no evidence that the old agent is gone.
+      recoverWorker = !!projectId && binding.role === 'worker' && !binding.parent && !this.inactiveTicket(binding) && unavailable
+        && (!!snapshot || !await this.activeWorkspace(binding, binding.projectId))
+      if (recoverWorker) {
+        await this.closeUnavailableChildren(binding.id)
+        if (!this.canReplace(binding) || this.children(binding.id).some(child => !child.closed)) {
+          throw new Error('Previous assignment owned work must finish cleanup before replacement')
         }
+        snapshot = undefined
+        canSwitch = true
+      } else if (projectId && binding.role === 'orchestrator' && this.replacementProfile(binding) && this.canReplace(binding)
+        && snapshot?.archivedAt && !snapshot.activeTurn) {
+        snapshot = undefined
+        canSwitch = true
+      } else if (snapshot) {
         if (binding.nativeSessionId && !snapshot.persistence?.sessionId) throw new Error('The original Paseo native identity is unavailable')
         const history = await this.syncTimeline(binding)
         binding = this.binding(binding.id)
@@ -374,7 +424,7 @@ export class PaseoRuntime {
       }
     }
 
-    const selected = this.replacementProfile(binding)
+    const selected = recoverWorker ? binding.profile ?? this.roleRef(binding.role) : this.replacementProfile(binding)
     let replacement = this.state.get('replacement', binding.id)
     if (replacement && (!selected || this.replacementProfile(replacement))) {
       this.capabilities.delete(replacement.capabilityHash)
@@ -395,7 +445,7 @@ export class PaseoRuntime {
       snapshot = await this.launchRemote(binding, 'binding')
       const current = this.binding(binding.id)
       if (current.closed) {
-        await this.archiveRemote(binding.agentId)
+        await this.archiveRemote(current.agentId)
         throw new Error('The parent stopped while its child was being created')
       }
       binding = this.confirmCreation(current, snapshot)
@@ -415,63 +465,182 @@ export class PaseoRuntime {
   }
   private async switchProfile(binding: Binding, selection: ProfileRef, agent: ManagedAgent, pending?: Binding, original?: AgentSnapshotPayload) {
     this.rotating.add(binding.id)
-    let created: { replacement: Binding; snapshot: AgentSnapshotPayload }
+    let snapshot: AgentSnapshotPayload
     try {
-      const profile = pending?.profile ?? await this.launchProfile(selection.profileId)
+      const profile = pending?.profile ?? (binding.role === 'worker' && binding.profile ? binding.profile : await this.launchProfile(selection))
+      const projectId = this.config.paseo.projectId
+      const placement = projectId && binding.projectId === projectId ? { projectId, workspaceId: binding.workspaceId } : {}
       const replacement = pending ?? this.reserveBinding({ id: binding.id, cwd: binding.cwd, role: binding.role, ticketId: binding.ticketId,
-        parent: binding.parent, assignmentId: binding.assignmentId, generation: binding.generation }, profile, 'replacement')
-      created = { replacement, snapshot: await this.launchRemote(replacement, 'replacement', original?.title ?? undefined) }
+        parent: binding.parent, assignmentId: binding.assignmentId, generation: binding.generation, ...placement }, profile, 'replacement')
+      snapshot = await this.launchRemote(replacement, 'replacement', original?.title ?? undefined)
     } catch (error) {
       if (!original || original.status === 'closed' || binding.role !== 'orchestrator') throw error
       // Settings reports the failed selection while the working session stays bound.
       return
     }
-    const { replacement, snapshot } = created
-    if (this.host.lifetime.aborted || this.replacementProfile(replacement)) return
+    const prepared = this.state.get('replacement', binding.id)!
+    if (this.host.lifetime.aborted || this.replacementProfile(prepared)) return
     if (original) {
       // A turn started directly in Paseo while creation was in flight still belongs to the old session.
       const history = await this.syncTimeline(binding)
-      if (history.snapshot && !idleForReplacement(history.snapshot)) return
+      if (history.snapshot && !idleForReplacement(history.snapshot)) {
+        this.acceptSnapshot(binding.id, history.snapshot, true)
+        return
+      }
+    }
+    if (binding.createdRemote) {
+      // Recheck availability before committing the swap, including when the original had been missing.
+      const latest = (await this.client.fetchAgent(binding.agentId))?.agent
+      if (latest) {
+        if (latest.id !== binding.agentId || changedIdentity(binding, latest)) throw new Error('The original Paseo conversation identity changed')
+        if (latest.activeTurn || !latest.archivedAt && (!idleForReplacement(latest) || !original && latest.status !== 'closed')) {
+          this.acceptSnapshot(binding.id, latest, true)
+          return
+        }
+      }
     }
     const current = this.binding(binding.id)
-    if (this.host.lifetime.aborted || this.replacementProfile(replacement) || this.cancelling.has(binding.id)
-      || current.agentId !== binding.agentId || current.closed || current.identityError || current.resumeEpoch !== binding.resumeEpoch) return
+    if (this.host.lifetime.aborted || this.replacementProfile(prepared) || this.cancelling.has(binding.id)
+      || current.agentId !== binding.agentId || current.closed || current.identityError || current.resumeEpoch !== binding.resumeEpoch
+      || current.generation !== binding.generation || current.assignmentId !== binding.assignmentId) return
+    if (current.ticketId) {
+      const ticket = this.host.store.tickets.get(current.ticketId)
+      if (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== current.assignmentId) return
+    }
 
-    const prepared = this.state.get('replacement', binding.id)!
-    const next = this.confirmCreation(prepared, snapshot)
+    const next = this.confirmCreation({ ...prepared, assignmentId: current.assignmentId, generation: current.generation, handedBack: current.handedBack }, snapshot)
     this.activateReplacement(current, next)
     agent.session.append('model/selection', next.model)
     await this.syncTimeline(next)
     return { binding: next, snapshot }
   }
   private confirmCreation(binding: Binding, snapshot: AgentSnapshotPayload): Binding {
-    return { ...binding, createdRemote: true, workspaceId: snapshot.workspaceId, nativeSessionId: snapshot.persistence?.sessionId, serverId: this.serverId }
+    const workspaceId = snapshot.workspaceId ?? binding.workspaceId
+    const parent = binding.parent ? this.binding(binding.parent) : undefined
+    const projectId = binding.projectId ?? (workspaceId && parent?.workspaceId === workspaceId ? parent.projectId : undefined)
+    return { ...binding, createdRemote: true, workspaceId, projectId, nativeSessionId: snapshot.persistence?.sessionId, serverId: this.serverId }
+  }
+  private async requireActiveProject(projectId: string, role: Binding['role']): Promise<void> {
+    let detail = `Paseo could not verify configured project "${projectId}". Check that the project is active.`
+    try {
+      // The listProjects contract only lists active projects, using projectId as their identifier.
+      if ((await this.client.listProjects()).projects.some(project => project.projectId === projectId)) return
+      detail = `Configured Paseo project "${projectId}" was not found or is archived.`
+      throw new Error(detail)
+    } catch (error) {
+      if (role === 'orchestrator') this.mainProblem = { detail, at: at() }
+      throw error
+    }
+  }
+  private async activeWorkspace(binding: Binding, projectId?: string): Promise<boolean> {
+    if (!binding.workspaceId) return false
+    let cursor: string | undefined
+    do {
+      const page = await this.client.fetchWorkspaces({ filter: { projectId, query: binding.workspaceId }, page: { limit: 200, cursor } })
+      const workspace = page.entries.find(entry => entry.id === binding.workspaceId)
+      if (workspace) return (!projectId || workspace.projectId === projectId) && !workspace.archivingAt && resolve(workspace.workspaceDirectory) === resolve(binding.cwd)
+      if (!page.pageInfo.hasMore) return false
+      if (!page.pageInfo.nextCursor || page.pageInfo.nextCursor === cursor) throw new Error('Paseo workspace directory cursor did not advance')
+      cursor = page.pageInfo.nextCursor
+    } while (cursor)
+    return false
+  }
+  private async prepareProjectWorkspace(binding: Binding, kind: 'binding' | 'replacement', projectId: string): Promise<Binding> {
+    const current = () => {
+      const saved = this.state.get(kind, binding.id)
+      if (!saved || saved.agentId !== binding.agentId || saved.closed) throw new Error('Paseo session reservation changed during workspace creation')
+      return saved
+    }
+    const matches = binding.projectId === projectId && !!binding.workspaceId
+    if (matches && await this.activeWorkspace(binding, projectId)) return current()
+    binding = current()
+    if (matches || binding.contextRevision) {
+      // An expired workspace receipt or an earlier agent creation intent cannot be reused with a different placement.
+      const expired = binding
+      const { id, cwd, role, ticketId, parent, assignmentId, generation, profile } = expired
+      if (!profile) throw new Error('The saved Paseo Profile is unavailable')
+      binding = this.state.atomic(() => {
+        this.queueRetirement(expired, expired.agentId)
+        if (expired.previousAgentId) this.queueRetirement(expired, expired.previousAgentId)
+        return this.reserveBinding({ id, cwd, role, ticketId, parent, assignmentId, generation }, profile, kind)
+      })
+      this.capabilities.delete(expired.capabilityHash)
+    }
+    for (let retried = false; ; retried = true) {
+      const attempt = binding.workspaceCreationAttempt ?? 0
+      const result = await this.client.createWorkspace({ source: { kind: 'directory', path: binding.cwd, projectId },
+        idempotencyKey: attempt ? `superagent:workspace-retry:${binding.agentId}:${projectId}:${attempt}` : `superagent:workspace:${binding.agentId}:${projectId}` }).catch((error: unknown) => {
+        if (error instanceof Error && error.message === expiredWorkspaceReceipt) return undefined
+        throw error
+      })
+      if (result && (result.workspace || result.error !== expiredWorkspaceReceipt)) {
+        if (result.error || !result.workspace?.id) throw new Error(result.error ?? 'Paseo could not create a workspace in the configured project')
+        if (result.workspace.projectId !== projectId || resolve(result.workspace.workspaceDirectory) !== resolve(binding.cwd)) {
+          throw new Error('Paseo returned a workspace outside the configured project or directory')
+        }
+        // A retained creation receipt can still describe a workspace archived since the original request.
+        const workspaceId = result.workspace.id
+        if (await this.activeWorkspace({ ...current(), workspaceId, projectId }, projectId)) {
+          binding = { ...current(), workspaceId, projectId }
+          this.state.put(kind, binding.id, binding)
+          return binding
+        }
+      }
+      // The completed receipt's resource is gone. Commit a fresh key before another remote request.
+      binding = { ...current(), workspaceCreationAttempt: attempt + 1 }
+      this.state.put(kind, binding.id, binding)
+      if (retried) throw new Error(expiredWorkspaceReceipt)
+    }
   }
   private async launchRemote(binding: Binding, kind: 'binding' | 'replacement', title?: string) {
+    const projectId = this.config.paseo.projectId
+    if (projectId && !binding.parent) await this.requireActiveProject(projectId, binding.role)
+    let projectPreparation = false
     try {
+      mkdirSync(binding.cwd, { recursive: true })
+      const parent = binding.parent ? this.binding(binding.parent) : undefined
+      // Older unconfirmed children already have a receipt for a caller-only placement request.
+      if (parent?.workspaceId && !binding.contextRevision && !binding.workspaceId) {
+        binding = { ...binding, workspaceId: parent.workspaceId, projectId: parent.projectId }
+        this.state.put(kind, binding.id, binding)
+      } else if (projectId && !parent) {
+        projectPreparation = true
+        binding = await this.prepareProjectWorkspace(binding, kind, projectId)
+        projectPreparation = false
+      }
       const wrapperDirectory = this.writeToolWrapper(binding)
       const magpieDirectory = this.magpieRouterDirectory(binding)
-      mkdirSync(binding.cwd, { recursive: true })
       const effective = this.snapshot(binding), body = snapshotBody(effective)
-      if (!binding.contextRevision) {
-        binding = { ...binding, contextRevision: sha256(body), contextPromptRevision: effective.promptRevision }
+      const name = binding.creationTitle ?? this.sessionTitle(binding, title)
+      if (!binding.contextRevision || !binding.creationTitle) {
+        binding = { ...binding, creationTitle: name, contextRevision: binding.contextRevision ?? sha256(body),
+          contextPromptRevision: binding.contextPromptRevision ?? effective.promptRevision }
         this.state.put(kind, binding.id, binding)
       }
       const commands = commandEnvironment(this.commandEnvironment(binding))
       const isolation = Object.fromEntries(Object.entries(commands).filter(([name]) => sessionEnvironment.has(name)))
-      const name = this.sessionTitle(binding, title)
+      const workspaceId = parent || binding.projectId ? binding.workspaceId : undefined
       const snapshot = await this.client.createAgent({ agentId: binding.agentId, idempotencyKey: `superagent:${binding.agentId}`, ...binding.model, cwd: binding.cwd,
         title: name,
-        ...(binding.parent ? { callerAgentId: this.binding(binding.parent).agentId } : {}),
+        ...(workspaceId ? { workspaceId } : {}),
+        ...(parent ? { callerAgentId: parent.agentId } : {}),
         systemPrompt: contextBlock(body) + '\n\n' + this.toolInstructions(binding),
-        env: { ...isolation, SUPERAGENT_CONTROL_FILE: binding.file, PATH: [...(magpieDirectory ? [magpieDirectory] : []), wrapperDirectory, commands.PATH ?? ''].join(delimiter) } })
+        env: { ...isolation, SUPERAGENT_CONTROL_FILE: binding.file, PATH: [...(magpieDirectory ? [magpieDirectory] : []), wrapperDirectory, commands.PATH ?? ''].join(delimiter) } }).catch(async (error: unknown) => {
+        if (kind === 'binding' && binding.parent && !binding.createdRemote && error instanceof Error && error.message === expiredAgentReceipt) {
+          await this.stopChild(binding.id, true)
+        }
+        throw error
+      })
       if (snapshot.id !== binding.agentId || changedIdentity(binding, snapshot)) throw new Error('Paseo returned a different conversation identity')
+      if (workspaceId && snapshot.workspaceId !== workspaceId) throw new Error('Paseo returned a different workspace identity')
       if (binding.role === 'orchestrator' && (snapshot.status === 'error' || snapshot.status === 'closed')) throw new Error('Paseo returned a failed main session')
       await this.nameWorkspace(binding, snapshot.workspaceId, name)
       return snapshot
     } catch (error) {
       if (binding.role === 'orchestrator') {
-        this.mainProblem = { detail: `Paseo could not create the main session for Profile "${binding.profile?.name}" (${binding.provider}). Check the Profile in Paseo or select another in Settings → Eval.`, at: at() }
+        this.mainProblem = { detail: projectPreparation
+          ? `Paseo could not prepare the main workspace in configured project "${projectId}". Check the project and workspace in Paseo.`
+          : `Paseo could not create the main session for Profile "${binding.profile?.name}" (${binding.provider}). Check the Profile in Paseo or select another in Settings → Eval.`, at: at() }
       }
       throw error
     }
@@ -479,7 +648,15 @@ export class PaseoRuntime {
   private replacementProfile(binding: Binding): ProfileRef | undefined {
     if (binding.role === 'worker' && binding.profile) return
     const selected = this.roleRef(binding.role)
-    if (!binding.profile || selected.profileId !== binding.profile.profileId) return selected
+    const projectId = this.config.paseo.projectId
+    const migrate = binding.role === 'orchestrator' && projectId && binding.projectId !== projectId
+      && (binding.createdRemote || binding.contextRevision || binding.workspaceId)
+    if (!binding.profile || selected.profileId !== binding.profile.profileId || migrate) return selected
+  }
+  private inactiveTicket(binding: Binding): boolean {
+    if (!binding.ticketId) return false
+    const ticket = this.host.store.tickets.get(binding.ticketId)
+    return !ticket || !liveTicket(ticket)
   }
   private canReplace(binding: Binding): boolean {
     return !this.submitting.has(binding.id) && !this.cancelling.has(binding.id) && !this.rotating.has(binding.id)
@@ -497,6 +674,7 @@ export class PaseoRuntime {
         if (row.acceptedAt || row.consumedAt) this.state.put('delivery', row.id, { ...row, removedAt: at(),
           error: row.consumedAt ? undefined : 'The archived Paseo conversation did not confirm this input' })
         else this.state.put('delivery', row.id, { ...row, remoteId: stableId(`input:${next.agentId}:${row.message.id}`), body: messageBody(row.message), attempt: undefined,
+          nativeMessageId: undefined, priorBodyDigests: undefined, imageFallback: undefined, omittedImageIds: undefined, error: undefined,
           queueEpoch: 0, promptRevision: undefined, contextRevision: undefined, noticeIds: undefined })
       }
     })
@@ -513,18 +691,20 @@ export class PaseoRuntime {
   private queueRetirement(binding: Binding, agentId: string): void {
     this.state.put('retirement', agentId, { id: agentId, owner: binding.id, serverId: binding.serverId })
   }
-  private async archiveRemote(agentId: string): Promise<void> {
+  private async archiveRemote(agentId: string, idleOnly = false): Promise<boolean> {
     const old = (await this.client.fetchAgent(agentId))?.agent
-    if (!old || old.archivedAt) return
+    if (!old || old.archivedAt) return true
     if (old.id !== agentId) throw new Error('Paseo returned a different conversation identity during archival')
+    if (idleOnly && !idleForReplacement(old)) return false
     if (old.status !== 'closed') await this.client.cancelAgent(agentId)
     await this.client.archiveAgent(agentId)
+    return true
   }
   private async archiveRetirements(owner: string): Promise<void> {
     for (const retirement of this.state.list('retirement', owner)) {
       if (this.host.lifetime.aborted || retirement.serverId && this.serverId && retirement.serverId !== this.serverId) return
       try {
-        await this.archiveRemote(retirement.id)
+        if (!await this.archiveRemote(retirement.id, true)) continue
         this.archiveFailures.delete(retirement.id)
         this.state.delete('retirement', retirement.id)
       } catch {
@@ -568,7 +748,7 @@ export class PaseoRuntime {
     return next
   }
   assertBinding(binding: Binding): void {
-    if (this.closing || binding.closed || this.host.lifetime.aborted) throw new Error('Application execution is stopped')
+    if (this.closing || binding.closed || this.childrenClosing.has(binding.id) || this.host.lifetime.aborted) throw new Error('Application execution is stopped')
     const current = this.binding(binding.id)
     if (binding.identityError || current.identityError) throw new Error('The original Paseo conversation identity changed')
     if (current.closed || current.status === 'closed' || current.agentId !== binding.agentId || current.generation !== binding.generation
@@ -646,6 +826,17 @@ export class PaseoRuntime {
     const row = this.state.get('delivery', `${owner}:${id}`)
     if (row && !row.removedAt && !row.finishedAt) await this.enqueue(owner, row.message, row.mode)
   }
+  private staleWorkerDelivery(binding: Binding, row: Delivery): boolean {
+    return binding.role === 'worker' && row.remoteId !== stableId(`input:${binding.agentId}:${row.message.id}`)
+  }
+  /** A managed worker receipt belongs to its remote conversation; legacy history-only records still use the application transcript. */
+  holdsWorkerDelivery(owner: string, id: string): boolean | undefined {
+    const binding = this.binding(owner)
+    if (binding.role !== 'worker') return
+    const row = this.state.get('delivery', `${owner}:${id}`)
+    if (!row) return
+    return !this.staleWorkerDelivery(binding, row) && (!!row.consumedAt || !row.removedAt && !!(row.queuedAt || row.acceptedAt))
+  }
   private async enqueue(owner: string, message: UserMessage, mode: 'queue' | 'steer'): Promise<void> {
     const key = `${owner}:${message.id}`, previous = this.sending.get(key) ?? Promise.resolve()
     const sending = previous.catch(() => {}).then(async () => {
@@ -662,7 +853,9 @@ export class PaseoRuntime {
     if (this.rotating.has(owner)) await this.creating.get(owner)
     let binding = this.refreshGeneration(this.binding(owner)); this.assertBinding(binding)
     const assigned = binding
-    const id = `${owner}:${message.id}`, existing = this.state.get('delivery', id)
+    const id = `${owner}:${message.id}`, saved = this.state.get('delivery', id)
+    // Explicitly authorized re-delivery to a replacement worker starts a new remote receipt, including its new body and images.
+    const existing = saved && !this.staleWorkerDelivery(binding, saved) ? saved : undefined
     if (existing && (existing.consumedAt || existing.acceptedAt && !existing.removedAt)) {
       if (existing.removedAt || existing.finishedAt || existing.generation !== binding.generation || existing.assignmentId !== binding.assignmentId) return
       const history = await this.syncTimeline(binding)
@@ -1010,10 +1203,44 @@ export class PaseoRuntime {
   private childBusy(owner: string): boolean {
     return this.state.list('execution').some(item => item.childAlias === owner && ['reserved', 'running', 'stopping'].includes(item.state))
   }
+  /** Confirm terminal children even if their local agent was never loaded, before trying to restore their parent. */
+  private async closeUnavailableChildren(parent?: string): Promise<void> {
+    for (const child of parent ? this.children(parent) : this.state.list('binding')) {
+      const current = this.binding(child.id)
+      if (!current.parent || this.creating.has(current.id)) continue
+      if (current.closed) {
+        if (!this.state.get('binding', current.parent)) {
+          for (const execution of this.state.list('execution').filter(row => row.childAlias === current.id && row.notification === 'pending')) {
+            await this.deliverChildEnd(current, execution)
+          }
+        }
+        continue
+      }
+      if (current.serverId && this.serverId && current.serverId !== this.serverId) throw new Error('The persisted conversation belongs to a different Paseo server')
+      const snapshot = (await this.client.fetchAgent(current.agentId))?.agent
+      if (await this.closeUnavailableChild(current, snapshot)) continue
+      // Parent replacement must resolve a missing, unconfirmed child's attempted receipt before it can proceed.
+      if (parent && !snapshot && !current.createdRemote && current.contextRevision) {
+        try { await this.ensure(current) }
+        catch (error) { if (!this.binding(current.id).closed) throw error }
+      }
+    }
+  }
+  private async closeUnavailableChild(binding: Binding, snapshot: AgentSnapshotPayload | undefined): Promise<boolean> {
+    if (!binding.parent) return false
+    const unavailable = snapshot ? !!snapshot.archivedAt || snapshot.status === 'closed' && !snapshot.activeTurn : binding.createdRemote
+    if (!unavailable && this.state.get('binding', binding.parent)) return false
+    if (binding.serverId && this.serverId && binding.serverId !== this.serverId) throw new Error('The persisted conversation belongs to a different Paseo server')
+    if (snapshot && (snapshot.id !== binding.agentId || changedIdentity(binding, snapshot))) throw new Error('The original Paseo conversation identity changed')
+    const current = this.binding(binding.id)
+    if (current.agentId !== binding.agentId) return false
+    if (!current.closed) await this.stopChild(binding.id, unavailable || !snapshot)
+    return true
+  }
   private wakeChildWaiters(owner: string): void { for (const wake of this.childWaiters.get(owner) ?? []) wake(); this.childWaiters.delete(owner) }
   private settleChild(owner: string): void {
-    const binding = this.binding(owner)
-    if (binding.closed || this.childrenClosing.has(owner) || this.context.agents.get(owner)?.status !== 'idle') return
+    const binding = this.state.get('binding', owner)
+    if (!binding || binding.closed || this.childrenClosing.has(owner) || this.context.agents.get(owner)?.status !== 'idle') return
     if (this.jobs.list(owner).some(job => ['reserved', 'running', 'stopping'].includes(job.state)) || this.children(owner).some(child => this.childBusy(child.id))) return
     const execution = this.state.list('execution').find(item => item.childAlias === owner && ['reserved', 'running'].includes(item.state))
     if (!execution) return
@@ -1021,11 +1248,10 @@ export class PaseoRuntime {
     const complete: OwnedExecution = { ...execution, state: 'completed', endedAt: at(), notification: 'pending' }
     this.state.put('execution', execution.id, complete)
     // Enqueue the result before releasing the parent's wait so its new turn keeps the slot.
-    void this.childEnded(binding, complete).then(disposition => {
-      this.state.put('execution', complete.id, { ...this.state.get('execution', complete.id)!, notification: disposition })
-    }).catch(() => {}).finally(() => { this.wakeChildWaiters(owner); if (binding.parent) this.settleChild(binding.parent) })
+    void this.deliverChildEnd(binding, complete).catch(() => {}).finally(() => { this.wakeChildWaiters(owner); if (binding.parent) this.settleChild(binding.parent) })
   }
   private failChild(owner: string, status: 'error' | 'closed'): Promise<void> {
+    const stopping = this.stoppingChildren.get(owner); if (stopping) return stopping
     const active = this.failingChildren.get(owner); if (active) return active
     const work = this.cleanupFailedChild(owner, status).finally(() => { this.failingChildren.delete(owner) })
     this.failingChildren.set(owner, work); return work
@@ -1035,18 +1261,19 @@ export class PaseoRuntime {
     if (!execution) return
     this.invalidate(owner)
     this.state.put('execution', execution.id, { ...execution, state: 'stopping', failure: status === 'error' ? 'provider-error' : 'provider-closed', cleanupPending: true })
+    await this.stopChildWork(owner)
+    const complete: OwnedExecution = { ...this.state.get('execution', execution.id)!, state: status === 'error' ? 'failed' : 'killed', endedAt: at(), cleanupPending: false, notification: 'pending' }
+    this.state.put('execution', complete.id, complete)
+    try { await this.deliverChildEnd(this.binding(owner), complete) }
+    finally { this.wakeChildWaiters(owner) }
+  }
+  private async stopChildWork(owner: string): Promise<void> {
     const jobs = this.jobs.list(owner).filter(job => ['reserved', 'running', 'stopping'].includes(job.state))
     const waits = jobs.map(job => this.jobs.wait(job.id, 10_000, owner))
     for (const job of jobs) this.jobs.kill(job.id, owner)
     await Promise.all(waits)
     if (this.jobs.list(owner).some(job => ['reserved', 'running', 'stopping'].includes(job.state))) throw new Error('Child shell cleanup has not completed')
     await Promise.all(this.state.list('binding').filter(child => child.parent === owner && !child.closed).map(child => this.stopChild(child.id)))
-    const complete: OwnedExecution = { ...this.state.get('execution', execution.id)!, state: status === 'error' ? 'failed' : 'killed', endedAt: at(), cleanupPending: false, notification: 'pending' }
-    this.state.put('execution', complete.id, complete)
-    try {
-      const disposition = await this.childEnded(this.binding(owner), complete)
-      this.state.put('execution', complete.id, { ...this.state.get('execution', complete.id)!, notification: disposition })
-    } finally { this.wakeChildWaiters(owner) }
   }
   private async syncTimeline(binding: Binding): Promise<DeliveryHistory> {
     const held = new Set<string>(), ambiguous = new Set<string>(), turns = new Map<string, TurnEvidence>()
@@ -1076,7 +1303,7 @@ export class PaseoRuntime {
     const agent = this.context.agents.get(binding.id)
     if (!(agent instanceof ManagedAgent)) return { held, ambiguous, turns }
     const deliveries = this.state.list('delivery', binding.id)
-    const application = deliveries.filter(row => !directDelivery(row))
+    const application = deliveries.filter(row => !directDelivery(row) && !this.staleWorkerDelivery(binding, row))
     const byRemoteId = new Map(application.map(row => [row.remoteId, row]))
     const byMessageId = new Map(application.map(row => [row.message.id, row]))
     const users = pages.flatMap(page => page.entries.map(entry => entry.item))
@@ -1205,8 +1432,21 @@ export class PaseoRuntime {
   /** Restore the persisted IDs before the Executor reconciles assignments; never use resumeAgent to clone them. */
   async recover(ensuredMainId?: string): Promise<void> {
     await this.ready
+    await this.closeUnavailableChildren()
     for (const binding of this.state.list('binding').filter(binding => !binding.closed)) {
-      if (binding.id !== ensuredMainId) await this.ensure(binding)
+      if (this.binding(binding.id).closed) continue
+      if (this.config.paseo.projectId && this.inactiveTicket(binding)) {
+        // Deleted historical workers keep their local records and are rebuilt only if the ticket becomes live again.
+        const snapshot = binding.createdRemote ? (await this.client.fetchAgent(binding.agentId))?.agent : undefined
+        if (!snapshot || snapshot.archivedAt || snapshot.status === 'closed') {
+          if (binding.parent) await this.stopChild(binding.id)
+          continue
+        }
+      }
+      if (binding.id !== ensuredMainId) {
+        try { await this.ensure(binding) }
+        catch (error) { if (binding.parent && this.binding(binding.id).closed) continue; throw error }
+      }
       this.replayConsumed(binding.id)
       if (binding.role === 'orchestrator') for (const row of this.state.list('delivery', binding.id)) if (row.queuedAt && !row.acceptedAt && !row.consumedAt && !row.removedAt) {
         this.state.put('delivery', row.id, { ...row, queueEpoch: this.binding(binding.id).resumeEpoch ?? 0 })
@@ -1227,13 +1467,17 @@ export class PaseoRuntime {
   }
   async reconcile(): Promise<void> {
     if (!this.callbacksReady || this.host.lifetime.aborted) return
-    for (const binding of this.state.list('binding').filter(binding => !binding.closed && this.context.agents.has(binding.id))) {
-      if (!binding.createdRemote || this.replacementProfile(binding) || this.state.get('replacement', binding.id) || this.state.list('retirement', binding.id).length
-        || binding.role === 'orchestrator' && this.mainProblem) {
+    for (const binding of this.state.list('binding').filter(binding => !binding.closed)) {
+      if (this.binding(binding.id).closed) continue
+      const loaded = this.context.agents.has(binding.id)
+      if (!loaded && (!binding.parent || !binding.createdRemote)) continue
+      if (loaded && (!binding.createdRemote || this.replacementProfile(binding) || this.state.get('replacement', binding.id) || this.state.list('retirement', binding.id).length
+        || binding.role === 'orchestrator' && this.mainProblem)) {
         await this.ensure(binding).catch(() => {})
         continue
       }
       const snapshot = (await this.client.fetchAgent(binding.agentId))?.agent
+      if (await this.closeUnavailableChild(binding, snapshot) || !loaded) continue
       if (snapshot) await this.queueUpdate(binding.id, snapshot, true)
       this.replayConsumed(binding.id)
       void this.flushQueued(binding.id)
@@ -1245,9 +1489,7 @@ export class PaseoRuntime {
     }
     for (const execution of this.state.list('execution').filter(row => row.kind === 'child' && row.notification === 'pending' && row.childAlias)) {
       const binding = this.binding(execution.childAlias!)
-      if (!binding.closed) await this.childEnded(binding, execution).then(disposition => {
-        this.state.put('execution', execution.id, { ...execution, notification: disposition })
-      }).catch(() => {})
+      await this.deliverChildEnd(binding, execution).catch(() => {})
     }
   }
   private replayConsumed(owner: string): void {
@@ -1345,7 +1587,7 @@ export class PaseoRuntime {
       generation: parent.generation, state: 'reserved', createdAt: at(), cwd: parent.cwd, label: input.name ?? 'Child task', childAlias: id }
     this.state.put('execution', execution.id, execution)
     try {
-      const agent = await this.create(id, parent.cwd, 'dsh-superagent-worker', parent, profile)
+      const agent = await this.create(id, parent.cwd, 'dsh-superagent-worker', { parent, profile })
       const child = this.binding(id)
       this.state.put('execution', execution.id, { ...execution, childAgentId: child.agentId })
       signal?.throwIfAborted()
@@ -1368,25 +1610,43 @@ export class PaseoRuntime {
     await this.agent(child.id).steer({ id: `child-input:${randomUUID()}`, role: 'user', content: [{ type: 'text', text }], source: { kind: 'dsh-superagent', form: 'relay' } })
   }
   async interruptChild(parent: Binding, id: string): Promise<void> { this.assertBinding(this.binding(parent.id)); await this.stopChild(this.ownedChild(parent, id).id) }
-  private stopChild(id: string): Promise<void> {
+  private stopChild(id: string, unavailable = false): Promise<void> {
     const existing = this.stoppingChildren.get(id); if (existing) return existing
-    const pending = this.stopOwnedChild(id).finally(() => { this.stoppingChildren.delete(id) })
+    const pending = Promise.resolve(this.failingChildren.get(id)).catch(() => {}).then(() => this.stopOwnedChild(id, unavailable))
+      .finally(() => { this.stoppingChildren.delete(id) })
     this.stoppingChildren.set(id, pending); return pending
   }
-  private async stopOwnedChild(id: string): Promise<void> {
+  private async stopOwnedChild(id: string, unavailable: boolean): Promise<void> {
     const binding = this.binding(id); if (binding.closed) return
     this.childrenClosing.add(id); this.invalidate(id)
-    await Promise.all(this.state.list('binding').filter(child => child.parent === id && !child.closed).map(child => this.stopChild(child.id)))
-    for (const job of this.jobs.list(id)) if (['reserved', 'running', 'stopping'].includes(job.state)) this.jobs.kill(job.id, id)
-    const snapshot = (await this.client.fetchAgent(binding.agentId))?.agent
-    if (snapshot) { await this.client.cancelAgent(binding.agentId); await this.client.archiveAgent(binding.agentId) }
-    this.state.put('binding', id, { ...binding, closed: true, status: 'closed' })
-    const agent = this.context.agents.get(id); if (agent) { this.context.agents.delete(id); this.context.emit('agent/disposed', { agent }) }
-    for (const execution of this.state.list('execution').filter(execution => execution.childAlias === id && ['reserved', 'running'].includes(execution.state))) {
-      this.state.put('execution', execution.id, { ...execution, state: 'killed', endedAt: at() })
+    try {
+      await this.stopChildWork(id)
+      if (!unavailable) await this.archiveRemote(binding.agentId)
+      const closed: Binding = { ...this.binding(id), closed: true, status: 'closed' }
+      const notify = unavailable && !!closed.parent && !!this.state.get('binding', closed.parent)
+      this.state.atomic(() => {
+        this.state.put('binding', id, closed)
+        for (const execution of this.state.list('execution').filter(execution => execution.childAlias === id)) {
+          if (['reserved', 'running', 'stopping'].includes(execution.state)) {
+            this.state.put('execution', execution.id, { ...execution, state: 'killed', endedAt: at(), cleanupPending: false,
+              ...(unavailable ? { failure: 'provider-closed' } : {}), notification: notify ? 'pending' : 'discarded' })
+          } else if (!notify && execution.notification === 'pending') {
+            this.state.put('execution', execution.id, { ...execution, notification: 'discarded' })
+          }
+        }
+      })
+      this.capabilities.delete(closed.capabilityHash)
+      const agent = this.context.agents.get(id)
+      if (agent) { agent.status = 'closed'; this.context.agents.delete(id); this.context.emit('agent/disposed', { agent }) }
+      if (notify && this.callbacksReady && closed.parent && !this.creating.has(closed.parent)) {
+        for (const execution of this.state.list('execution').filter(row => row.childAlias === id && row.notification === 'pending')) {
+          await this.deliverChildEnd(closed, execution).catch(() => {})
+        }
+      }
+    } finally {
+      this.childrenClosing.delete(id)
+      if (this.binding(id).closed) { this.wakeChildWaiters(id); if (binding.parent) this.settleChild(binding.parent) }
     }
-    this.childrenClosing.delete(id)
-    this.wakeChildWaiters(id)
   }
   /** Human handoff retains shell jobs without callbacks or slots; trigger handback never calls this entry. */
   handoff(owner: string): void {
@@ -1418,19 +1678,25 @@ export class PaseoRuntime {
     if (!delivery?.acceptedAt && !delivery?.consumedAt) return 'queued'
   }
   private async childEnded(binding: Binding, execution: OwnedExecution): Promise<'delivered' | 'discarded'> {
-    if (!binding.parent) return 'discarded'
+    const parent = binding.parent ? this.state.get('binding', binding.parent) : undefined
+    if (!parent) return 'discarded'
     if (!this.context.orchestrator || this.closing || this.host.lifetime.aborted) throw new Error('The child owner is unavailable')
-    const parent = this.binding(binding.parent)
     const ticket = parent.ticketId ? this.host.store.tickets.get(parent.ticketId) : undefined
-    if (parent.closed || parent.handedBack || parent.assignmentId !== execution.assignmentId || parent.generation !== execution.generation
-      || parent.ticketId && (!ticket || !liveTicket(ticket))) return 'discarded'
+    if (parent.closed || parent.handedBack || this.childrenClosing.has(parent.id) || parent.assignmentId !== execution.assignmentId || parent.generation !== execution.generation
+      || parent.ticketId && (!ticket || !liveTicket(ticket) || latestAssignment(ticket)?.id !== execution.assignmentId)) return 'discarded'
     this.assertBinding(parent)
-    await this.syncTimeline(binding)
-    const text = this.agent(binding.id).session.snapshotEvents().filter(event => event.type === 'assistant/message').at(-1)?.data.message.content
+    if (!binding.closed) await this.syncTimeline(binding)
+    const text = this.state.list('event', binding.id).filter(event => event.type === 'assistant/message').at(-1)?.data.message.content
       .filter(part => part.type === 'text').map(part => part.text).join('\n') ?? ''
+    if (!this.state.get('binding', parent.id)) return 'discarded'
     this.assertBinding(parent)
     await this.agent(parent.id).steer({ id: `child-ended:${execution.id}`, role: 'user', content: [{ type: 'text', text: JSON.stringify({ child_agent: binding.agentId, state: execution.state, failure: execution.failure, result: text }) }], source: { kind: 'tool-jobs', form: 'notice' } })
     return 'delivered'
+  }
+  private async deliverChildEnd(binding: Binding, execution: OwnedExecution): Promise<void> {
+    const disposition = await this.childEnded(binding, execution)
+    const current = this.state.get('execution', execution.id)
+    if (current?.notification === 'pending') this.state.put('execution', current.id, { ...current, notification: disposition })
   }
   /** Close this application's gateway and transports after Runtime has reconciled and stopped its owned work. */
   async close(): Promise<void> {

@@ -1,7 +1,7 @@
 /** An injected daemon transport with real application sessions, private HTTP guards, and persistent SQLite ledgers. */
 import { mkdtempSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { vi } from 'vitest'
 import { PaseoRuntime, type PaseoOptions } from '../../src/runtime/paseo.ts'
 import { Runtime } from '../../src/app/runtime.ts'
@@ -17,6 +17,13 @@ import type { Binding } from '../../src/runtime/state.ts'
 
 type Client = NonNullable<PaseoOptions['client']>
 type Snapshot = Awaited<ReturnType<Client['createAgent']>>
+type Project = Awaited<ReturnType<Client['listProjects']>>['projects'][number]
+type WorkspaceResponse = Awaited<ReturnType<Client['createWorkspace']>>
+type Workspace = NonNullable<WorkspaceResponse['workspace']>
+type WorkspaceInput = Parameters<Client['createWorkspace']>[0]
+type WorkspaceRecord = Workspace & { archivedAt?: string }
+const creationFingerprint = (intent: object) => JSON.stringify(intent, (_key, value) => value && typeof value === 'object' && !Array.isArray(value)
+  ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a.localeCompare(b))) : value)
 export const assessorProfile: RoleModel = { profileId: 'eval-example', name: 'Assessor', provider: 'pi', model: 'example-pi', thinkingOptionId: 'high' }
 export const executorProfile: RoleModel = { profileId: 'worker-example', name: 'Executor', provider: 'codex', model: 'example-codex',
   modeId: 'full-access', thinkingOptionId: 'medium', featureValues: { reasoning: true } }
@@ -25,6 +32,9 @@ export class TestDaemon {
   readonly snapshots: Map<string, Snapshot> = new Map()
   readonly history = new Map<string, { seqStart: number; seqEnd: number; item: Record<string, unknown> }[]>()
   readonly creates: Parameters<Client['createAgent']>[0][] = []
+  readonly workspaceCreates: WorkspaceInput[] = []
+  readonly projects = new Map<string, Project & { archivedAt?: string }>()
+  readonly workspaces = new Map<string, WorkspaceRecord>()
   readonly workspaceTitles = new Map<string, string | null>()
   readonly sent: { agentId: string; text: string; messageId: string; images?: { data: string; mimeType: string }[] }[] = []
   readonly archived: string[] = []
@@ -33,22 +43,120 @@ export class TestDaemon {
   exposeInput = true
   timelineEpoch = 'epoch'
   private epoch = 0
+  private workspaceSequence = 0
+  private readonly workspaceReceipts = new Map<string, { fingerprint: string; workspace: Workspace }>()
+  private readonly agentReceipts = new Map<string, { fingerprint: string; agent?: Snapshot }>()
   private readonly raw = new Set<(message: unknown) => void>()
   private readonly listeners = new Set<(event: unknown) => void>()
   private timestamp() { return new Date(1_800_000_000_000 + this.epoch++).toISOString() }
+  addProject(projectId: string, rootPath = '/fixture/project'): Project {
+    const project: Project = { projectId, projectRootPath: resolve(rootPath), projectDisplayName: basename(rootPath), projectKind: 'git' }
+    this.projects.set(projectId, project)
+    return project
+  }
+  private directoryProject(path: string): Project & { archivedAt?: string } {
+    const cwd = resolve(path)
+    return [...this.projects.values()].find(project => !project.archivedAt && project.projectRootPath === cwd)
+      ?? this.addProject(`prj_legacy_${this.projects.size}`, cwd)
+  }
+  archiveProject(projectId: string, deleteAgents = false): void {
+    const project = this.projects.get(projectId)!
+    project.archivedAt = this.timestamp()
+    for (const workspace of this.workspaces.values()) if (workspace.projectId === projectId) {
+      workspace.archivedAt = project.archivedAt
+      for (const snapshot of this.snapshots.values()) if (snapshot.workspaceId === workspace.id) {
+        if (deleteAgents) this.snapshots.delete(snapshot.id)
+        else this.snapshots.set(snapshot.id, { ...snapshot, archivedAt: project.archivedAt, status: 'closed', updatedAt: this.timestamp() })
+      }
+    }
+  }
+  private makeWorkspace(project: Project, cwd: string, id: string, title?: string | null): Workspace {
+    const workspace: Workspace = { id, projectId: project.projectId, projectDisplayName: project.projectDisplayName,
+      projectRootPath: project.projectRootPath, projectKind: project.projectKind, workspaceDirectory: resolve(cwd), workspaceKind: 'checkout',
+      name: title || basename(cwd), title: title || null, archivingAt: null, status: 'done', statusEnteredAt: null, activityAt: null, scripts: [] }
+    this.workspaces.set(id, workspace)
+    return workspace
+  }
+  private activeWorkspace(workspace: WorkspaceRecord): boolean {
+    const project = this.projects.get(workspace.projectId)
+    return !!project && !project.archivedAt && !workspace.archivedAt
+  }
   readonly client = {
     isConnected: true,
     connect: async () => { for (const cb of this.raw) cb({ type: 'status', payload: { status: 'server_info', serverId: 'srv_test' } }) },
     close: async () => {},
     subscribeRawMessages: (cb: (value: unknown) => void) => { this.raw.add(cb); return () => { this.raw.delete(cb) } },
     subscribe: (cb: (value: unknown) => void) => { this.listeners.add(cb); return () => { this.listeners.delete(cb) } },
+    listProjects: async (): Promise<Awaited<ReturnType<Client['listProjects']>>> => ({ requestId: 'projects',
+      projects: [...this.projects.values()].filter(project => !project.archivedAt).map(({ archivedAt: _archivedAt, ...project }) => project) }),
+    fetchWorkspaces: async (options?: Parameters<Client['fetchWorkspaces']>[0]) => {
+      const { filter, page } = options ?? {}
+      const entries = [...this.workspaces.values()].filter(workspace => this.activeWorkspace(workspace)
+        && (!filter?.projectId || workspace.projectId === filter.projectId)
+        && (!filter?.query || [workspace.id, workspace.projectId, workspace.name].some(value => value.toLowerCase().includes(filter.query!.toLowerCase()))))
+        .map(({ archivedAt: _archivedAt, ...workspace }) => workspace)
+      const offset = Number(page?.cursor ?? 0), limit = page?.limit ?? 200
+      const hasMore = offset + limit < entries.length
+      return { requestId: 'workspaces', entries: entries.slice(offset, offset + limit), emptyProjects: [], pageInfo: { hasMore,
+        nextCursor: hasMore ? String(offset + limit) : null, prevCursor: page?.cursor ?? null } }
+    },
+    createWorkspace: async (input: WorkspaceInput): Promise<WorkspaceResponse> => {
+      this.workspaceCreates.push(input)
+      const response = (workspace: Workspace | null, error: string | null = null, errorCode?: string): WorkspaceResponse => ({
+        requestId: input.requestId ?? 'workspace', workspace, error, errorCode, setupTerminalId: null })
+      const { requestId: _requestId, onEvent: _onEvent, idempotencyKey, ...intent } = input
+      const fingerprint = creationFingerprint(intent)
+      const previous = idempotencyKey && this.workspaceReceipts.get(idempotencyKey)
+      if (previous) {
+        if (previous.fingerprint !== fingerprint) return response(null, 'workspace_request_key_conflict')
+        if (!this.workspaces.has(previous.workspace.id)) return response(null, 'Previously created workspace no longer exists')
+        return response(structuredClone(previous.workspace))
+      }
+      if (input.source.kind !== 'directory') throw new Error('Fixture supports directory workspace creation only')
+      const project = input.source.projectId ? this.projects.get(input.source.projectId) : this.directoryProject(input.source.path)
+      if (!project) return response(null, `Unknown project: ${input.source.projectId}`, 'unknown_project')
+      if (project.archivedAt) return response(null, `Archived project: ${project.projectId}`, 'archived_project')
+      const id = `wks_${(++this.workspaceSequence).toString(16).padStart(16, '0')}`
+      const workspace = this.makeWorkspace(project, input.source.path, id, input.title)
+      if (idempotencyKey) this.workspaceReceipts.set(idempotencyKey, { fingerprint, workspace: structuredClone(workspace) })
+      return response(workspace)
+    },
     createAgent: async (input: Parameters<Client['createAgent']>[0]) => {
       this.creates.push(input)
-      if (this.snapshots.has(input.agentId!)) return this.snapshots.get(input.agentId!)!
+      const { requestId: _requestId, onEvent: _onEvent, idempotencyKey, ...intent } = input
+      const fingerprint = creationFingerprint(intent)
+      if (idempotencyKey) {
+        const receipt = this.agentReceipts.get(idempotencyKey)
+        if (receipt && receipt.fingerprint !== fingerprint) throw new Error('agent_request_key_conflict')
+        if (receipt?.agent) {
+          if (!this.snapshots.has(receipt.agent.id)) throw new Error('Previously created agent no longer exists')
+          return structuredClone(receipt.agent)
+        }
+        this.agentReceipts.set(idempotencyKey, { fingerprint })
+      }
+      const complete = (agent: Snapshot) => {
+        if (idempotencyKey) this.agentReceipts.set(idempotencyKey, { fingerprint, agent: structuredClone(agent) })
+        return agent
+      }
+      const caller = input.callerAgentId ? this.snapshots.get(input.callerAgentId) : undefined
+      if (input.callerAgentId && (!caller || caller.archivedAt)) throw new Error('Caller agent not found')
+      const workspaceId = input.workspaceId ?? caller?.workspaceId
+      let workspace = workspaceId ? this.workspaces.get(workspaceId) : undefined
+      if (workspaceId && (!workspace || !this.activeWorkspace(workspace))) throw new Error(`Workspace ${workspaceId} not found`)
+      const previous = this.snapshots.get(input.agentId!)
+      if (previous) {
+        if (workspaceId && previous.workspaceId !== workspaceId) throw new Error('agent_request_key_conflict')
+        return complete(previous)
+      }
+      if (!workspace) {
+        const cwd = resolve(input.cwd!)
+        const project = this.directoryProject(cwd)
+        workspace = this.makeWorkspace(project, cwd, `workspace-${input.agentId}`, input.title)
+      }
       const snapshot = { id: input.agentId, provider: input.provider, model: input.model ?? null, thinkingOptionId: input.thinkingOptionId,
-        currentModeId: input.modeId ?? null, title: input.title, cwd: input.cwd,
-        workspaceId: `workspace-${input.agentId}`, persistence: { sessionId: `native-${input.agentId}` }, status: 'idle', updatedAt: this.timestamp() } as Snapshot
-      this.snapshots.set(snapshot.id, snapshot); this.history.set(snapshot.id, []); return snapshot
+        currentModeId: input.modeId ?? null, title: input.title, cwd: workspace.workspaceDirectory,
+        workspaceId: workspace.id, persistence: { sessionId: `native-${input.agentId}` }, status: 'idle', updatedAt: this.timestamp() } as Snapshot
+      this.snapshots.set(snapshot.id, snapshot); this.history.set(snapshot.id, []); return complete(snapshot)
     },
     fetchAgent: async (id: string) => this.snapshots.has(id) ? { agent: this.snapshots.get(id) } : null,
     fetchAgentTimeline: async (id: string, options: { limit?: number; cursor?: { seq: number } } = {}) => {
@@ -72,7 +180,12 @@ export class TestDaemon {
       this.status(id, 'closed')
     },
     updateAgent: async (id: string, { name }: { name: string }) => { this.snapshots.set(id, { ...this.snapshots.get(id)!, title: name }) },
-    setWorkspaceTitle: async (id: string, title: string | null) => { this.workspaceTitles.set(id, title); return { title } },
+    setWorkspaceTitle: async (id: string, title: string | null) => {
+      this.workspaceTitles.set(id, title)
+      const workspace = this.workspaces.get(id)
+      if (workspace) this.workspaces.set(id, { ...workspace, title, name: title || basename(workspace.workspaceDirectory) })
+      return { title }
+    },
     getDaemonConfig: async () => ({ config: { agentProfiles: this.profiles.map(({ profileId, ...profile }) => ({ ...profile, id: profileId })) } }),
     listAvailableProviders: async () => ({ providers: this.providers }),
   } as unknown as Client
@@ -92,7 +205,7 @@ export class TestDaemon {
   }
 }
 
-export async function managedFixture({ instanceId, roleTitles, ...options }: PaseoOptions & { instanceId?: string; roleTitles?: StandaloneConfig['paseo']['roleTitles'] } = {}, directory?: string, daemon = new TestDaemon()) {
+export async function managedFixture({ instanceId, roleTitles, projectId, ...options }: PaseoOptions & { instanceId?: string; projectId?: string; roleTitles?: StandaloneConfig['paseo']['roleTitles'] } = {}, directory?: string, daemon = new TestDaemon()) {
   const root = directory ?? mkdtempSync(join(tmpdir(), 'superagent-runtime-'))
   vi.spyOn(Setup.prototype, 'run').mockResolvedValue(true)
   vi.spyOn(Setup.prototype, 'configured').mockReturnValue(true)
@@ -102,7 +215,7 @@ export async function managedFixture({ instanceId, roleTitles, ...options }: Pas
     seed.saveSettings(SettingsSchema.parse({ ...seed.settings(), eval: { mode: 'auto', model: assessorProfile }, executor: { model: executorProfile },
       policy: { sources: { feishu: { allowed: [{ id: MEMBER }], syncChat: CHAT }, github: { allowed: [{ id: 'alice' }] } } } })); seed.close()
   }
-  const adapter = new PaseoRuntime(loadConfig({ stateDir: root, instanceId, paseo: { roleTitles } }), { client: daemon.client, ...options })
+  const adapter = new PaseoRuntime(loadConfig({ stateDir: root, instanceId, paseo: { roleTitles, projectId } }), { client: daemon.client, ...options })
   await adapter.ready
   const runtime = new Runtime(adapter.context, testMachine({ stateDir: root }), () => {})
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)

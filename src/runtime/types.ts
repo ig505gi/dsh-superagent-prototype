@@ -71,7 +71,7 @@ export interface Agent {
 }
 export interface SessionController {
   resolveAgent(id: string): Promise<{ agent: Agent } | { error: { code: string; message?: string } }>
-  create(input: { sessionId: string; workspaceId: string; agentPreset: string }): Promise<void>
+  create(input: { sessionId: string; workspaceId: string; agentPreset: string; profileId?: string }): Promise<void>
   rename(input: { sessionId: string; title: string }): Promise<void>
   inspect(id: string): Promise<{ events: SessionEvent[] }>
   modelCatalog(): Promise<ModelCatalog>

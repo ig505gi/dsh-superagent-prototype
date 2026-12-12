@@ -6,10 +6,11 @@ import { LIMITS } from './limits.ts'
 import { z } from 'zod'
 import { ADMISSION_DEFAULTS, type Admission, type AdmissionCell, type AdmissionRow } from './admission.ts'
 import { key, type AssessmentOutcome, type Mandate, type Policy, type PolicyEffect, type SourceScope, type Strength, type Thread, type Ticket,
-  type Trigger, type ActorRef, type GateResult, type MandateBasis, READ_ONLY_INVESTIGATION_RULE, isReadOnlyInvestigation } from './core/index.ts'
+  type Trigger, type ActorRef, type GateResult, type MandateBasis, type ProfileRef, READ_ONLY_INVESTIGATION_RULE, isReadOnlyInvestigation } from './core/index.ts'
 import { sameName } from './infra/text.ts'
 import { WORKER_COMMANDS } from './infra/environment.ts'
 export { READ_ONLY_INVESTIGATION_RULE, isReadOnlyInvestigation } from './core/model.ts'
+export type { ProfileRef } from './core/model.ts'
 
 export const RuleIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/)
 export const RuleMatchSchema = z.object({ rule_id: RuleIdSchema, reason: z.string().trim().min(1).max(500) }).strict()
@@ -88,8 +89,7 @@ const profileRefFields = { profileId: profileValue, name: profileValue }
 /** A saved role selection: the Paseo Profile to use, resolved to launch parameters when a session is created.
  *  Legacy full launch snapshots are accepted and reduced to this identity. */
 export const ProfileRefSchema = z.object(profileRefFields).passthrough()
-  .transform(({ profileId, name }) => ({ profileId, name }))
-export type ProfileRef = z.infer<typeof ProfileRefSchema>
+  .transform(({ profileId, name }): ProfileRef => ({ profileId, name }))
 export const RoleModelSchema = z.object({
   ...profileRefFields,
   provider: profileValue,
@@ -117,9 +117,10 @@ export const EvalConfigSchema = z.object({
 }).strict()
 const CommandNameSchema = z.string().regex(/^[A-Za-z0-9._-]+$/).refine(name => name !== '.' && name !== '..', 'Not a command name')
   .refine(name => !WORKER_COMMANDS.includes(name), `${WORKER_COMMANDS.join(', ')} cannot be blocked`)
-/** Executor settings: worker model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
+/** Executor settings: worker model, optional investigation model, concurrency, ticket directory root (empty defaults to `<stateDir>/work`), `prepare` command, and blocked commands. */
 export const ExecutorConfigSchema = z.object({
   model: ProfileRefSchema.nullable().default(null),
+  investigationModel: ProfileRefSchema.nullable().default(null),
   maxWorkers: z.number().int().min(LIMITS.maxWorkers.min).max(LIMITS.maxWorkers.max).default(3),
   directory: z.string().trim().refine(path => path === '' || path.startsWith('/'), 'An absolute path, or empty for <stateDir>/work').default(''),
   prepare: z.string().max(LIMITS.prepareCommand).default(''),

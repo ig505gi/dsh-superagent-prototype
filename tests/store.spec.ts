@@ -235,6 +235,24 @@ it('keeps the settings as versions: the current settings are the snapshot of the
   store.close()
 })
 
+it('reads a pre-investigationModel SQLite settings revision with a null default and no migration', () => {
+  const path = join(directory, 'orchestrator.sqlite'), store = new Store(path)
+  store.saveSettings({ executor: { model: { profileId: 'worker', name: 'Worker' } } })
+  const version = store.settingsHistory()[0]!
+  const { investigationModel: _added, ...executor } = version.settings.executor
+  const legacy = { ...version, settings: { ...version.settings, executor } }
+  const record = KV.settings.version(version.revision)
+  store.db.prepare('UPDATE kv SET value = ? WHERE key = ?').run(JSON.stringify(legacy), record)
+  store.close()
+  const reopened = new Store(path)
+  try {
+    expect(reopened.settings().executor).toEqual({ ...executor, investigationModel: null })
+    expect(reopened.get(record)).toEqual(legacy)
+    expect(reopened.get(KV.settings.revision)).toBe(version.revision)
+    expect(reopened.get(KV.store.schema)).toBe(SCHEMA_VERSION)
+  } finally { reopened.close() }
+})
+
 it('replaces a working-set column an earlier build defined otherwise, and drops one this version no longer has', () => {
   const path = join(directory, 'orchestrator.sqlite')
   const db = new DatabaseSync(path)

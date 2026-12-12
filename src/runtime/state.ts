@@ -5,10 +5,11 @@ import type { ModelSelection, SessionEvent, UserMessage } from './types.ts'
 import type { RoleModel } from '../policy.ts'
 
 export interface Binding {
-  id: string; agentId: string; serverId?: string; workspaceId?: string; nativeSessionId?: string; cwd: string
+  id: string; agentId: string; serverId?: string; workspaceId?: string; projectId?: string; nativeSessionId?: string; cwd: string
   role: 'orchestrator' | 'worker'; ticketId?: string; parent?: string; assignmentId?: string; generation: number
   capabilityHash: string; file: string; provider: string; profile?: RoleModel; model: ModelSelection; createdRemote: boolean; status: string
-  contextRevision?: string; contextPromptRevision?: number; previousAgentId?: string
+  workspaceCreationAttempt?: number
+  creationTitle?: string; contextRevision?: string; contextPromptRevision?: number; previousAgentId?: string
   closed?: boolean; handedBack?: boolean
   resumeEpoch?: number; remoteUpdatedAt?: string
   identityError?: 'native-session-changed' | 'provider-changed'

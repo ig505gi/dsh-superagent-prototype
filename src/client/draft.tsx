@@ -50,12 +50,14 @@ function mergeList([base, mine, theirs]: unknown[][], field: string, conflicts: 
 }
 
 interface Stored<V, M> { base: V; value: V; revision: number; meta?: M }
-function read<V, M>(key: string | undefined): Stored<V, M> | undefined {
+function read<V, M>(key: string | undefined, normalize: (value: V) => V): Stored<V, M> | undefined {
   if (!key) return undefined
   try {
     const stored = JSON.parse(sessionStorage.getItem(key) ?? 'null') as Partial<Stored<V, M>> | null
     // Drop drafts without `base` (stored by older versions) because they cannot be three-way merged.
-    return stored && 'base' in stored && 'value' in stored && Number.isInteger(stored.revision) ? stored as Stored<V, M> : undefined
+    if (!stored || !('base' in stored) || !('value' in stored) || !Number.isInteger(stored.revision)) return undefined
+    const draft = stored as Stored<V, M>
+    return { ...draft, base: normalize(draft.base), value: normalize(draft.value) }
   } catch (error) { void error /* An unreadable draft is dropped; the saved value stays authoritative. */; return undefined }
 }
 
@@ -97,7 +99,8 @@ export function draftReducer<V, M>(state: DraftState<V, M>, action: DraftAction<
       if (phase === 'saving') return state
       const { revision, saved } = action
       if (state.sent) return revision >= state.sent.revision ? { phase: 'clean', seen: revision } : { ...state, seen: revision }
-      if (!draft || draft.revision === revision) return { ...state, seen: revision }
+      if (!draft) return { ...state, seen: revision }
+      if (draft.revision === revision) return same(draft.value, saved) ? { phase: 'clean', seen: revision } : { ...state, seen: revision }
       const paths: string[][] = []
       const value = merge3(draft.base, draft.value, saved, paths) as V
       if (same(value, saved)) return { phase: 'clean', seen: revision }
@@ -129,14 +132,16 @@ export interface DraftOptions<V> {
   key?: string
   saved: V
   revision: number | undefined
+  normalize?: (value: V) => V
   save: (value: V, revision: number, base: V) => Promise<{ revision: number; restarting?: boolean }>
   reload: () => Promise<unknown>
 }
 /** Manage a settings draft, persisting unsaved edits in `sessionStorage` and rebasing them when newer server revisions arrive. */
-export function useDraft<V, M = undefined>({ key, saved, revision, save, reload }: DraftOptions<V>) {
+export function useDraft<V, M = undefined>({ key, saved: rawSaved, revision, save, reload, normalize = value => value }: DraftOptions<V>) {
   const { restart } = usePanel()
+  const saved = normalize(rawSaved)
   const [state, dispatch] = useReducer(draftReducer<V, M>, undefined, () => {
-    const stored = read<V, M>(key)
+    const stored = read<V, M>(key, normalize)
     const initial: DraftState<V, M> = stored ? { phase: 'editing', draft: stored, notice: { kind: 'restored' } } : { phase: 'clean' }
     return revision === undefined ? initial : draftReducer(initial, { type: 'revisionArrived', saved, revision })
   })
@@ -169,7 +174,7 @@ export function useDraft<V, M = undefined>({ key, saved, revision, save, reload 
   return { state, value: state.sent?.value ?? state.draft?.value ?? saved, meta: state.draft?.meta,
     revision: state.draft?.revision ?? revision ?? 0, dirty: state.draft !== undefined,
     busy: state.phase === 'saving' || state.phase === 'awaitingRevision', submit,
-    edit: (value: V, meta?: M) => dispatch({ type: 'edit', value, meta, saved, revision }), discard: () => dispatch({ type: 'discard' }) }
+    edit: (value: V, meta?: M) => dispatch({ type: 'edit', value: normalize(value), meta, saved, revision }), discard: () => dispatch({ type: 'discard' }) }
 }
 
 /** Sticky save/discard bar for a settings block; transfers focus back to its parent block when hidden so keyboard navigation does not reset. */

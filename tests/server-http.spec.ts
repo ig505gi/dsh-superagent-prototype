@@ -444,7 +444,7 @@ describe('standalone startup', () => {
     } finally { await second.stop() }
   })
 
-  it('recovers an unavailable persisted main session after an explicit Profile change', async () => {
+  it('recovers a confirmed missing persisted main session after an explicit Profile change', async () => {
     vi.stubEnv('PASEO_PASSWORD', undefined)
     vi.stubEnv('PASEO_PASSWORD_FILE', undefined)
     const stateDir = join(root, 'unavailable-main'), daemon = new TestDaemon(), port = await unusedPort()
@@ -455,9 +455,9 @@ describe('standalone startup', () => {
     const original = first.adapter.binding(first.runtime.masterId)
     await first.stop()
 
-    const fetchAgent = daemon.client.fetchAgent
-    const refuseOld = vi.spyOn(daemon.client, 'fetchAgent').mockImplementation((...args) =>
-      args[0] === original.agentId ? Promise.reject(new Error('Injected restore failure')) : fetchAgent(...args))
+    daemon.snapshots.delete(original.agentId)
+    daemon.history.delete(original.agentId)
+    const cancel = vi.spyOn(daemon.client, 'cancelAgent'), archive = vi.spyOn(daemon.client, 'archiveAgent')
     const second = await start()
     try {
       const api = await loginForManagement(port)
@@ -470,9 +470,50 @@ describe('standalone startup', () => {
       await vi.waitFor(() => expect(second.runtime.health.runtime?.state).toBe('ready'))
       expect(second.adapter.binding(original.id)).toMatchObject({ createdRemote: true, profile: executorProfile })
       expect(daemon.creates).toHaveLength(2)
-      expect(daemon.archived).toEqual([])
+      expect(cancel).not.toHaveBeenCalledWith(original.agentId)
+      expect(archive).not.toHaveBeenCalledWith(original.agentId)
+      expect(second.adapter.state.get('retirement', original.agentId)).toBeUndefined()
+    } finally { await second.stop() }
+  })
+
+  it('keeps the original main on a Profile save while its fetch is failing and restores processing after connectivity returns', async () => {
+    vi.stubEnv('PASEO_PASSWORD', undefined)
+    vi.stubEnv('PASEO_PASSWORD_FILE', undefined)
+    const stateDir = join(root, 'main-fetch-failure'), daemon = new TestDaemon(), port = await unusedPort()
+    vi.spyOn(deployment, 'resolveDeployment').mockResolvedValue(testDeployment({ stateDir, feishu: undefined }))
+    const start = () => startApplication({ stateDir, port, paseo: { main: { profileId: assessorProfile.profileId },
+      worker: { profileId: executorProfile.profileId } } }, opts(daemon))
+    const first = await start(), original = first.adapter.binding(first.runtime.masterId)
+    await first.stop()
+    daemon.status(original.agentId, 'running', false)
+    const fetchAgent = daemon.client.fetchAgent
+    const refuseOld = vi.spyOn(daemon.client, 'fetchAgent').mockImplementation((...args) =>
+      args[0] === original.agentId ? Promise.reject(new Error('Injected transport failure')) : fetchAgent(...args))
+    const cancel = vi.spyOn(daemon.client, 'cancelAgent'), archive = vi.spyOn(daemon.client, 'archiveAgent')
+    const second = await start()
+    try {
+      const api = await loginForManagement(port), resolve = vi.spyOn(second.adapter.context.sessionController, 'resolveAgent')
+      const save = async () => {
+        const { revision, value } = JSON.parse((await api('settings')).body).blocks.eval
+        expect((await api('settings/eval', { revision, value: { ...value, model: executorProfile } })).status).toBe(200)
+      }
+      expect(second.runtime.health.runtime?.state).toBe('error')
+      await save()
+      await vi.waitFor(() => expect(resolve).toHaveBeenCalledWith(original.id))
+      const attempt = resolve.mock.results[0]!
+      await expect(attempt.value).rejects.toThrow('Injected transport failure')
+      expect(second.runtime.health.runtime?.state).toBe('error')
+      expect(second.adapter.binding(original.id).agentId).toBe(original.agentId)
+      expect(daemon.creates).toHaveLength(1)
+      expect(daemon.snapshots.get(original.agentId)?.status).toBe('running')
+      expect(cancel).not.toHaveBeenCalledWith(original.agentId)
+      expect(archive).not.toHaveBeenCalledWith(original.agentId)
       refuseOld.mockRestore()
-      await second.adapter.reconcile()
+      daemon.status(original.agentId, 'idle', false)
+      await save()
+      await vi.waitFor(() => expect(second.runtime.health.runtime?.state).toBe('ready'))
+      expect(second.adapter.binding(original.id)).toMatchObject({ createdRemote: true, profile: executorProfile })
+      expect(daemon.creates).toHaveLength(2)
       expect(daemon.archived).toEqual([original.agentId])
     } finally { await second.stop() }
   })

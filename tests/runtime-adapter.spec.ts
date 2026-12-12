@@ -1,19 +1,987 @@
 /** Production adapter contracts through its real SQLite and HTTP boundaries; the daemon is injected, models are not invoked. */
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterEach, expect, it, vi } from 'vitest'
-import { assessorProfile, executorProfile, managedFixture, type ManagedFixture } from './fixtures/paseo-runtime.ts'
+import { assessorProfile, executorProfile, managedFixture, TestDaemon, type ManagedFixture } from './fixtures/paseo-runtime.ts'
 import { trashSync } from './fixtures/trash.ts'
-import { latestAssignment } from '../src/core/index.ts'
-import { RuntimeState } from '../src/runtime/state.ts'
+import { latestAssignment, threadKey } from '../src/core/index.ts'
+import { READ_ONLY_INVESTIGATION_RULE, isReadOnlyInvestigation, settingsPolicy, SettingsSchema } from '../src/policy.ts'
+import { paseoKind, paseoTrigger } from '../src/sources/paseo.ts'
+import { RuntimeState, type Binding, type OwnedExecution } from '../src/runtime/state.ts'
 import { Store } from '../src/app/store.ts'
 import { KV } from '../src/kv.ts'
 import { deferred, track } from './fixtures/async.ts'
-import { feishu } from './fixtures/host.ts'
+import { CHAT, feishu, MEMBER } from './fixtures/host.ts'
 
 let fixture: ManagedFixture | undefined
-const open = async (options = {}) => fixture = await managedFixture(options)
+const open = async (options: Parameters<typeof managedFixture>[0] = {}, daemon?: TestDaemon) => fixture = await managedFixture(options, undefined, daemon)
 afterEach(async () => { if (fixture) { await fixture.close(); trashSync(fixture.root, { recursive: true, force: true }); fixture = undefined }; vi.restoreAllMocks(); vi.unstubAllEnvs() })
+
+const projectId = 'prj_superagent_shared'
+function sharedDaemon() {
+  const daemon = new TestDaemon()
+  daemon.addProject(projectId)
+  return daemon
+}
+
+it('binds the orchestrator, implementation worker and read-only investigation to one explicitly selected Project', async () => {
+  const daemon = sharedDaemon(), list = vi.spyOn(daemon.client, 'listProjects'), provision = vi.spyOn(daemon.client, 'createWorkspace'), create = vi.spyOn(daemon.client, 'createAgent')
+  const f = await open({ projectId, roleTitles: { orchestrator: 'Dispatcher', worker: 'Worker' } }, daemon)
+  const worker = await f.acceptedTicket()
+  f.runtime.sources.register(paseoKind)
+  const receiver = 'd070f3ad-19fa-4af3-a3f0-479ef668bc66', settings = f.runtime.store.settings()
+  f.runtime.store.saveSettings(SettingsSchema.parse({ ...settings, sources: { ...settings.sources, paseo: { enabled: true, config: { sessions: [{ id: receiver }] } } },
+    policy: { ...settings.policy, sources: { ...settings.policy.sources, paseo: { allowed: [{ id: 'operator' }] } },
+      rules: [{ id: READ_ONLY_INVESTIGATION_RULE, name: 'Read-only investigation', enabled: true, instruction: 'Investigate only.' }] } }))
+  const trigger = paseoTrigger(receiver, { id: 'investigation', from: 'operator', at: new Date().toISOString(), text: 'Why did CI fail? Investigate only.' }, [])
+  f.runtime.receive(trigger); await f.runtime.idle()
+  const evalContext = await f.rpc(f.runtime.masterId, 'tool', { name: 'orchestrator_eval', args: { trigger_id: trigger.id } })
+  expect(await evalContext.json()).not.toHaveProperty('isError')
+  const decision = await f.rpc(f.runtime.masterId, 'tool', { name: 'orchestrator_eval_decide', args: { trigger_id: trigger.id, decision: 'accept',
+    title: 'Investigate CI failure', scope: 'Read-only evidence', reason: 'Investigate only', worktree_name: 'investigate-ci', intent_evidence: trigger.text,
+    direction: { implementation_requested: false, investigation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: trigger.text },
+    rule_assessments: [{ rule_id: READ_ONLY_INVESTIGATION_RULE, matched: true, reason: 'Specific investigation request' }] } })
+  expect(await decision.json()).not.toHaveProperty('isError')
+  await f.runtime.idle()
+  const investigation = f.runtime.store.tickets.list().find(ticket => ticket.origin.triggerId === trigger.id)!
+  expect(investigation).toBeDefined()
+  expect(isReadOnlyInvestigation(investigation.mandate)).toBe(true)
+  const bindings = [f.adapter.binding(f.runtime.masterId), f.adapter.binding(worker.owner), f.adapter.binding(`worker-${investigation.id}`)]
+  expect(bindings[2]!.cwd).toBe(join(f.root, 'investigations', investigation.execution!.name))
+  expect(new Set(bindings.map(binding => binding.workspaceId)).size).toBe(3)
+  for (const [index, binding] of bindings.entries()) {
+    expect(binding).toMatchObject({ projectId, workspaceId: expect.any(String), createdRemote: true })
+    expect(daemon.workspaceCreates[index]).toEqual({ source: { kind: 'directory', path: binding.cwd, projectId }, idempotencyKey: `superagent:workspace:${binding.agentId}:${projectId}` })
+    expect(daemon.creates[index]).toMatchObject({ agentId: binding.agentId, workspaceId: binding.workspaceId, cwd: binding.cwd })
+    expect(list.mock.invocationCallOrder[index]).toBeLessThan(provision.mock.invocationCallOrder[index]!)
+    expect(provision.mock.invocationCallOrder[index]).toBeLessThan(create.mock.invocationCallOrder[index]!)
+    expect(daemon.workspaces.get(binding.workspaceId!)?.projectId).toBe(projectId)
+    expect(daemon.workspaceTitles.get(binding.workspaceId!)).toBeTruthy()
+  }
+  expect(daemon.creates[2]?.systemPrompt).toContain('grants read-only investigation only')
+  expect(daemon.workspaceCreates).toHaveLength(3)
+  expect(daemon.workspaces.size).toBe(3)
+  expect([...daemon.projects.keys()]).toEqual([projectId])
+})
+
+it.each([false, true])('reuses the persisted workspace and agent ID after an agent creation failure and restart (remote committed: %s)', async committed => {
+  const daemon = sharedDaemon(), createRemote = daemon.client.createAgent
+  const provision = vi.spyOn(daemon.client, 'createWorkspace'), create = vi.spyOn(daemon.client, 'createAgent')
+  let savedBeforeCreate: unknown
+  create.mockImplementationOnce(async input => {
+    const root = dirname(dirname(dirname(input.env!.SUPERAGENT_CONTROL_FILE!)))
+    const state = new RuntimeState(join(root, 'paseo.sqlite'))
+    try { savedBeforeCreate = state.list('binding').find(binding => binding.agentId === input.agentId) }
+    finally { state.close() }
+    if (committed) await createRemote(input)
+    throw new Error('Injected agent creation failure')
+  })
+  const f = await open({ projectId }, daemon), owner = f.runtime.masterId, reserved = f.adapter.binding(owner)
+  expect(f.runtime.health.runtime?.state).toBe('error')
+  expect(reserved).toMatchObject({ projectId, workspaceId: expect.any(String), createdRemote: false })
+  expect(savedBeforeCreate).toMatchObject({ agentId: reserved.agentId, projectId, workspaceId: reserved.workspaceId, createdRemote: false })
+  expect(create).toHaveBeenCalledOnce(); expect(provision).toHaveBeenCalledOnce()
+  await f.close(); fixture = undefined
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expect(fixture.adapter.binding(owner)).toMatchObject({ agentId: reserved.agentId, projectId, workspaceId: reserved.workspaceId, createdRemote: true })
+  expect(create).toHaveBeenCalledTimes(2)
+  expect(create.mock.calls[1]![0]).toMatchObject({ agentId: reserved.agentId, workspaceId: reserved.workspaceId })
+  expect(provision).toHaveBeenCalledOnce()
+  expect(daemon.workspaces.size).toBe(1)
+  expect(daemon.snapshots.size).toBe(1)
+  expect(daemon.projects.size).toBe(1)
+})
+
+it('replays the identical workspace request after its successful response is lost before the SQLite commit', async () => {
+  const daemon = sharedDaemon(), provision = daemon.client.createWorkspace
+  vi.spyOn(daemon.client, 'createWorkspace').mockImplementationOnce(async input => { await provision(input); throw new Error('Lost workspace response') })
+  const f = await open({ projectId, roleTitles: { orchestrator: 'Old title', worker: 'Worker' } }, daemon), owner = f.runtime.masterId
+  const reserved = f.adapter.binding(owner)
+  expect(reserved).toMatchObject({ createdRemote: false })
+  expect(reserved.workspaceId).toBeUndefined()
+  expect(daemon.creates).toHaveLength(0)
+  expect(daemon.workspaces.size).toBe(1)
+  const workspaceId = [...daemon.workspaces.keys()][0]
+  await f.close(); fixture = undefined
+  fixture = await managedFixture({ projectId, roleTitles: { orchestrator: 'New title', worker: 'Worker' } }, f.root, daemon)
+  expect(fixture.adapter.binding(owner)).toMatchObject({ agentId: reserved.agentId, workspaceId, projectId, createdRemote: true })
+  expect(daemon.workspaceCreates).toHaveLength(2)
+  expect(daemon.workspaceCreates[0]).toEqual(daemon.workspaceCreates[1])
+  expect(daemon.workspaceCreates[0]).not.toHaveProperty('title')
+  expect(daemon.workspaces.size).toBe(1)
+  expect(daemon.workspaceTitles.get(workspaceId!)).toBe('New title')
+})
+
+it.each(['response', 'reconnect rejection'] as const)('rotates a deleted workspace receipt durably after a lost response (%s)', async failure => {
+  const daemon = sharedDaemon(), provision = daemon.client.createWorkspace
+  const create = vi.spyOn(daemon.client, 'createWorkspace').mockImplementationOnce(async input => {
+    await provision(input); throw new Error('Lost original workspace response')
+  })
+  const f = await open({ projectId }, daemon), owner = f.runtime.masterId, reserved = f.adapter.binding(owner)
+  const originalKey = daemon.workspaceCreates[0]!.idempotencyKey, expired = [...daemon.workspaces.keys()][0]!
+  expect(reserved.workspaceId).toBeUndefined()
+  expect(reserved.createdRemote).toBe(false)
+  await f.close(); fixture = undefined
+  daemon.workspaces.delete(expired)
+  let rotatedKey: string | undefined
+  create.mockImplementation(async input => {
+    if (input.idempotencyKey !== originalKey && !rotatedKey) {
+      rotatedKey = input.idempotencyKey
+      const state = new RuntimeState(join(f.root, 'paseo.sqlite'))
+      try { expect(state.get('binding', owner)).toMatchObject({ agentId: reserved.agentId, workspaceCreationAttempt: 1, createdRemote: false }) }
+      finally { state.close() }
+      await provision(input)
+      throw new Error('Lost rotated workspace response')
+    }
+    const result = await provision(input)
+    if (input.idempotencyKey === originalKey) {
+      expect(result).toMatchObject({ workspace: null, error: 'Previously created workspace no longer exists' })
+      if (failure === 'reconnect rejection') throw new Error(result.error!)
+    }
+    return result
+  })
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.runtime.health.runtime?.state).toBe('error')
+  expect(fixture.adapter.binding(owner)).toMatchObject({ agentId: reserved.agentId, workspaceCreationAttempt: 1, createdRemote: false })
+  expect(fixture.adapter.binding(owner).workspaceId).toBeUndefined()
+  expect(rotatedKey).toBeTruthy(); expect(rotatedKey).not.toBe(originalKey)
+  expect(daemon.workspaces.size).toBe(1)
+  const recreated = [...daemon.workspaces.keys()][0]!
+  await fixture.close(); fixture = undefined
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expect(fixture.adapter.binding(owner)).toMatchObject({ agentId: reserved.agentId, workspaceId: recreated, projectId, createdRemote: true })
+  expect(daemon.workspaceCreates.map(input => input.idempotencyKey)).toEqual([originalKey, originalKey, rotatedKey, rotatedKey])
+  expect(daemon.creates).toHaveLength(1)
+  expect(daemon.workspaces.size).toBe(1)
+})
+
+it('reprovisions an unconfirmed workspace when an archived resource still has a successful creation receipt', async () => {
+  const daemon = sharedDaemon(), provision = daemon.client.createWorkspace
+  vi.spyOn(daemon.client, 'createWorkspace').mockImplementationOnce(async input => {
+    await provision(input); throw new Error('Lost workspace response before archive')
+  })
+  const f = await open({ projectId }, daemon), owner = f.runtime.masterId, reserved = f.adapter.binding(owner)
+  const expired = [...daemon.workspaces.values()][0]!
+  expect(reserved.workspaceId).toBeUndefined()
+  await f.close(); fixture = undefined
+  expired.archivedAt = new Date().toISOString()
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  const current = fixture.adapter.binding(owner)
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expect(current).toMatchObject({ agentId: reserved.agentId, projectId, workspaceCreationAttempt: 1, createdRemote: true })
+  expect(current.workspaceId).not.toBe(expired.id)
+  expect(daemon.workspaceCreates[0]).toEqual(daemon.workspaceCreates[1])
+  expect(daemon.workspaceCreates[2]!.idempotencyKey).not.toBe(daemon.workspaceCreates[0]!.idempotencyKey)
+  expect(daemon.creates).toHaveLength(1)
+  expect(daemon.creates[0]?.workspaceId).toBe(current.workspaceId)
+})
+
+it('keeps the original workspace receipt key when directory verification fails transiently', async () => {
+  const daemon = sharedDaemon()
+  vi.spyOn(daemon.client, 'fetchWorkspaces').mockRejectedValueOnce(new Error('Temporary workspace directory failure'))
+  const f = await open({ projectId }, daemon), owner = f.runtime.masterId, reserved = f.adapter.binding(owner)
+  expect(reserved.workspaceCreationAttempt).toBeUndefined()
+  expect(reserved.createdRemote).toBe(false)
+  expect(daemon.workspaces.size).toBe(1)
+  await f.adapter.context.sessionController.resolveAgent(owner)
+  expect(daemon.workspaceCreates).toHaveLength(2)
+  expect(daemon.workspaceCreates[0]).toEqual(daemon.workspaceCreates[1])
+  expect(daemon.workspaces.size).toBe(1)
+  expect(f.adapter.binding(owner)).toMatchObject({ agentId: reserved.agentId, projectId, createdRemote: true })
+})
+
+it('rotates a lost and deleted replacement workspace receipt while retaining the original main until confirmation', async () => {
+  const f = await open(), owner = f.runtime.masterId, original = f.adapter.binding(owner), daemon = f.daemon
+  await f.close(); fixture = undefined
+  daemon.addProject(projectId)
+  const provision = daemon.client.createWorkspace
+  vi.spyOn(daemon.client, 'createWorkspace').mockImplementationOnce(async input => {
+    await provision(input); throw new Error('Lost replacement workspace response')
+  })
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  const pending = fixture.adapter.state.get('replacement', owner)!
+  expect(pending.workspaceId).toBeUndefined()
+  expect(fixture.adapter.binding(owner).agentId).toBe(original.agentId)
+  expect(daemon.archived).toEqual([])
+  const expired = [...daemon.workspaces.values()].find(workspace => workspace.projectId === projectId)!
+  daemon.workspaces.delete(expired.id)
+  await fixture.adapter.refreshMainSession()
+  const migrated = fixture.adapter.binding(owner)
+  expect(migrated).toMatchObject({ agentId: pending.agentId, workspaceCreationAttempt: 1, projectId, createdRemote: true })
+  expect(migrated.workspaceId).not.toBe(expired.id)
+  expect(daemon.workspaceCreates[1]!.idempotencyKey).toBe(daemon.workspaceCreates[0]!.idempotencyKey)
+  expect(daemon.workspaceCreates[2]!.idempotencyKey).not.toBe(daemon.workspaceCreates[1]!.idempotencyKey)
+  expect(daemon.archived).toEqual([original.agentId])
+  expect(fixture.adapter.state.get('replacement', owner)).toBeUndefined()
+})
+
+it.each(['archived', 'deleted'] as const)('reprovisions a %s workspace without replaying its completed creation receipt', async state => {
+  const daemon = sharedDaemon()
+  vi.spyOn(daemon.client, 'createAgent').mockRejectedValueOnce(new Error('Injected agent creation failure'))
+  const f = await open({ projectId }, daemon), owner = f.runtime.masterId, expired = f.adapter.binding(owner)
+  expect(expired.workspaceId).toBeTruthy()
+  if (state === 'archived') daemon.workspaces.get(expired.workspaceId!)!.archivedAt = new Date().toISOString()
+  else daemon.workspaces.delete(expired.workspaceId!)
+  await f.adapter.context.sessionController.resolveAgent(owner)
+  const current = f.adapter.binding(owner)
+  expect(current).toMatchObject({ projectId, createdRemote: true })
+  expect(current.agentId).not.toBe(expired.agentId)
+  expect(current.workspaceId).not.toBe(expired.workspaceId)
+  expect(daemon.workspaceCreates).toHaveLength(2)
+  expect(daemon.workspaceCreates[1]!.idempotencyKey).toBe(`superagent:workspace:${current.agentId}:${projectId}`)
+  expect(daemon.creates[0]).toMatchObject({ agentId: current.agentId, workspaceId: current.workspaceId })
+  expect(daemon.projects.size).toBe(1)
+})
+
+it('reuses a valid workspace for an idle orchestrator Profile rotation within the selected Project', async () => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), owner = f.runtime.masterId, original = f.adapter.binding(owner)
+  await f.runtime.settings.save('eval', { ...f.runtime.store.settings().eval, model: executorProfile }, f.runtime.store.blockRevision('eval'), 'panel')
+  await vi.waitFor(() => expect(f.adapter.binding(owner).profile).toEqual(executorProfile))
+  await vi.waitFor(() => expect(daemon.archived).toEqual([original.agentId]))
+  const current = f.adapter.binding(owner)
+  expect(current.agentId).not.toBe(original.agentId)
+  expect(current).toMatchObject({ projectId, workspaceId: original.workspaceId, createdRemote: true })
+  expect(daemon.creates[1]).toMatchObject({ agentId: current.agentId, workspaceId: original.workspaceId })
+  expect(daemon.workspaceCreates).toHaveLength(1)
+  expect(daemon.workspaces.size).toBe(1)
+  expect(daemon.projects.size).toBe(1)
+  await f.adapter.reconcile()
+  expect(daemon.creates).toHaveLength(2)
+})
+
+it('creates a new workspace when a Profile rotation finds the existing workspace archived', async () => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), owner = f.runtime.masterId, original = f.adapter.binding(owner)
+  const archivedAt = new Date().toISOString()
+  daemon.workspaces.get(original.workspaceId!)!.archivedAt = archivedAt
+  daemon.snapshots.set(original.agentId, { ...daemon.snapshots.get(original.agentId)!, status: 'closed', archivedAt })
+  await f.runtime.settings.save('eval', { ...f.runtime.store.settings().eval, model: executorProfile }, f.runtime.store.blockRevision('eval'), 'panel')
+  await vi.waitFor(() => expect(f.adapter.binding(owner).profile).toEqual(executorProfile))
+  const current = f.adapter.binding(owner)
+  expect(current).toMatchObject({ projectId, createdRemote: true })
+  expect(current.workspaceId).not.toBe(original.workspaceId)
+  expect(daemon.workspaceCreates).toHaveLength(2)
+  expect(daemon.creates[1]!.workspaceId).toBe(current.workspaceId)
+  expect(daemon.projects.size).toBe(1)
+})
+
+it('automatically migrates a legacy orchestrator with an unchanged Profile and persists the new Project across restarts', async () => {
+  const f = await open(), owner = f.runtime.masterId, original = f.adapter.binding(owner), daemon = f.daemon
+  expect(original.projectId).toBeUndefined()
+  await f.close(); fixture = undefined
+  daemon.addProject(projectId)
+  const archive = daemon.client.archiveAgent
+  vi.spyOn(daemon.client, 'archiveAgent').mockImplementation(async id => {
+    expect(daemon.creates.at(-1)?.agentId).not.toBe(id)
+    expect(daemon.snapshots.get(daemon.creates.at(-1)!.agentId!)?.workspaceId).toBe(daemon.creates.at(-1)?.workspaceId)
+    return archive(id)
+  })
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  const migrated = fixture.adapter.binding(owner)
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expect(migrated).toMatchObject({ projectId, profile: original.profile, cwd: original.cwd, createdRemote: true })
+  expect(migrated.agentId).not.toBe(original.agentId)
+  expect(migrated.workspaceId).not.toBe(original.workspaceId)
+  expect(daemon.archived).toEqual([original.agentId])
+  expect(daemon.workspaceCreates).toHaveLength(1)
+  expect(daemon.workspaces.get(migrated.workspaceId!)?.projectId).toBe(projectId)
+  expect(daemon.projects.size).toBe(2)
+  await fixture.adapter.reconcile()
+  await fixture.close(); fixture = undefined
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.adapter.binding(owner)).toMatchObject({ agentId: migrated.agentId, workspaceId: migrated.workspaceId, projectId })
+  expect(daemon.creates).toHaveLength(2)
+  expect(daemon.workspaceCreates).toHaveLength(1)
+})
+
+it('keeps a working orchestrator bound until a failed Project migration succeeds using the persisted replacement workspace', async () => {
+  const f = await open(), owner = f.runtime.masterId, original = f.adapter.binding(owner), daemon = f.daemon
+  await f.close(); fixture = undefined
+  daemon.addProject(projectId)
+  vi.spyOn(daemon.client, 'createAgent').mockRejectedValueOnce(new Error('Injected replacement creation failure'))
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  const replacement = fixture.adapter.state.get('replacement', owner)!
+  expect(replacement).toMatchObject({ projectId, workspaceId: expect.any(String), createdRemote: false })
+  expect(fixture.adapter.binding(owner).agentId).toBe(original.agentId)
+  expect(fixture.runtime.health.runtime?.state).toBe('error')
+  expect(daemon.archived).toEqual([])
+  expect(daemon.workspaceCreates).toHaveLength(1)
+  await fixture.adapter.refreshMainSession()
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expect(fixture.adapter.binding(owner)).toMatchObject({ agentId: replacement.agentId, workspaceId: replacement.workspaceId, projectId, createdRemote: true })
+  expect(fixture.adapter.state.get('replacement', owner)).toBeUndefined()
+  expect(daemon.archived).toEqual([original.agentId])
+  expect(daemon.workspaceCreates).toHaveLength(1)
+})
+
+it('migrates an already configured orchestrator when the selected Project changes', async () => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), owner = f.runtime.masterId, original = f.adapter.binding(owner)
+  const target = 'prj_new_target'
+  daemon.addProject(target)
+  await f.close(); fixture = undefined
+  fixture = await managedFixture({ projectId: target }, f.root, daemon)
+  const migrated = fixture.adapter.binding(owner)
+  expect(migrated).toMatchObject({ projectId: target, createdRemote: true, cwd: original.cwd })
+  expect(migrated.workspaceId).not.toBe(original.workspaceId)
+  expect(daemon.archived).toEqual([original.agentId])
+  expect(daemon.workspaceCreates).toHaveLength(2)
+  expect(daemon.workspaceCreates[1]!.source).toEqual({ kind: 'directory', path: original.cwd, projectId: target })
+  expect(daemon.projects.size).toBe(2)
+})
+
+it('preserves a remotely running main when its first Project migration fetch throws despite a saved idle status', async () => {
+  const f = await open(), owner = f.runtime.masterId, original = f.adapter.binding(owner), daemon = f.daemon
+  await f.close(); fixture = undefined
+  daemon.addProject(projectId)
+  daemon.status(original.agentId, 'running', false)
+  const fetch = vi.spyOn(daemon.client, 'fetchAgent').mockRejectedValueOnce(new Error('Temporary main fetch failure'))
+  const cancel = vi.spyOn(daemon.client, 'cancelAgent'), archive = vi.spyOn(daemon.client, 'archiveAgent')
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.runtime.health.runtime?.state).toBe('error')
+  expect(fetch).toHaveBeenCalledWith(original.agentId)
+  expect(fixture.adapter.binding(owner).agentId).toBe(original.agentId)
+  expect(fixture.adapter.state.get('replacement', owner)).toBeUndefined()
+  expect(daemon.workspaceCreates).toHaveLength(0)
+  expect(daemon.creates).toHaveLength(1)
+  expect(cancel).not.toHaveBeenCalledWith(original.agentId)
+  expect(archive).not.toHaveBeenCalledWith(original.agentId)
+  expect(daemon.snapshots.get(original.agentId)?.status).toBe('running')
+  await fixture.adapter.refreshMainSession()
+  expect(fixture.adapter.binding(owner).agentId).toBe(original.agentId)
+  expect(cancel).not.toHaveBeenCalledWith(original.agentId)
+  daemon.status(original.agentId, 'idle', false)
+  await fixture.adapter.refreshMainSession()
+  expect(fixture.adapter.binding(owner)).toMatchObject({ projectId, createdRemote: true })
+  expect(fixture.adapter.binding(owner).agentId).not.toBe(original.agentId)
+  expect(daemon.archived).toEqual([original.agentId])
+})
+
+it('propagates a main fetch error during Profile rotation and retries only after the old turn is idle', async () => {
+  const f = await open({ projectId }, sharedDaemon()), owner = f.runtime.masterId, original = f.adapter.binding(owner)
+  f.daemon.status(original.agentId, 'running', false)
+  const settings = f.runtime.store.settings()
+  f.runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, model: executorProfile } })
+  const cancel = vi.spyOn(f.daemon.client, 'cancelAgent'), archive = vi.spyOn(f.daemon.client, 'archiveAgent')
+  vi.spyOn(f.daemon.client, 'fetchAgent').mockRejectedValueOnce(new Error('Main RPC interrupted'))
+  await expect(f.adapter.refreshMainSession()).rejects.toThrow('Main RPC interrupted')
+  expect(f.adapter.binding(owner).agentId).toBe(original.agentId)
+  expect(f.adapter.state.get('replacement', owner)).toBeUndefined()
+  expect(cancel).not.toHaveBeenCalled(); expect(archive).not.toHaveBeenCalled()
+  await f.adapter.refreshMainSession()
+  expect(f.adapter.binding(owner).agentId).toBe(original.agentId)
+  expect(f.daemon.snapshots.get(original.agentId)?.status).toBe('running')
+  expect(cancel).not.toHaveBeenCalled(); expect(archive).not.toHaveBeenCalled()
+  f.daemon.status(original.agentId, 'idle', false)
+  await f.adapter.refreshMainSession()
+  expect(f.adapter.binding(owner)).toMatchObject({ profile: executorProfile, workspaceId: original.workspaceId })
+  expect(f.daemon.archived).toEqual([original.agentId])
+})
+
+it.each([false, true])('keeps the old main bound when a prepared replacement cannot recheck its availability (first fetch missing: %s)', async missing => {
+  const f = await open({ projectId }, sharedDaemon()), owner = f.runtime.masterId, original = f.adapter.binding(owner)
+  const settings = f.runtime.store.settings()
+  f.runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, model: executorProfile } })
+  const fetchAgent = f.daemon.client.fetchAgent, cancel = vi.spyOn(f.daemon.client, 'cancelAgent'), archive = vi.spyOn(f.daemon.client, 'archiveAgent')
+  if (missing) f.daemon.status(original.agentId, 'running', false)
+  let queried = 0
+  const fetch = vi.spyOn(f.daemon.client, 'fetchAgent').mockImplementation(async id => {
+    if (id === original.agentId) {
+      if (++queried === 1 && missing) return null
+      if (queried === 2) {
+        f.daemon.status(original.agentId, 'running', false)
+        throw new Error('Lost availability recheck')
+      }
+    }
+    return fetchAgent(id)
+  })
+  await expect(f.adapter.refreshMainSession()).rejects.toThrow('Lost availability recheck')
+  expect(f.adapter.binding(owner).agentId).toBe(original.agentId)
+  const pending = f.adapter.state.get('replacement', owner)!
+  expect(pending).toMatchObject({ workspaceId: original.workspaceId, createdRemote: false })
+  expect(cancel).not.toHaveBeenCalled(); expect(archive).not.toHaveBeenCalled()
+  fetch.mockRestore()
+  await f.adapter.refreshMainSession()
+  expect(f.adapter.binding(owner).agentId).toBe(original.agentId)
+  expect(f.daemon.snapshots.get(original.agentId)?.status).toBe('running')
+  expect(cancel).not.toHaveBeenCalled(); expect(archive).not.toHaveBeenCalled()
+  f.daemon.status(original.agentId, 'idle', false)
+  await f.adapter.refreshMainSession()
+  expect(f.adapter.binding(owner)).toMatchObject({ agentId: pending.agentId, createdRemote: true, profile: executorProfile })
+  const attempts = f.daemon.creates.filter(input => input.agentId === pending.agentId)
+  expect(attempts).toEqual([attempts[0], attempts[0]])
+  expect(f.daemon.archived).toEqual([original.agentId])
+})
+
+it('defers retirement when an archival fetch fails and the superseded main starts another turn', async () => {
+  const f = await open({ projectId }, sharedDaemon()), owner = f.runtime.masterId, original = f.adapter.binding(owner)
+  const settings = f.runtime.store.settings()
+  f.runtime.store.saveSettings({ ...settings, eval: { ...settings.eval, model: executorProfile } })
+  const fetchAgent = f.daemon.client.fetchAgent, cancel = vi.spyOn(f.daemon.client, 'cancelAgent'), archive = vi.spyOn(f.daemon.client, 'archiveAgent')
+  let queried = 0
+  vi.spyOn(f.daemon.client, 'fetchAgent').mockImplementation(async id => {
+    if (id === original.agentId && ++queried === 3) throw new Error('Temporary archival fetch failure')
+    return fetchAgent(id)
+  })
+  await f.adapter.refreshMainSession()
+  expect(f.adapter.binding(owner).agentId).not.toBe(original.agentId)
+  expect(f.adapter.state.get('retirement', original.agentId)).toBeTruthy()
+  expect(cancel).not.toHaveBeenCalled(); expect(archive).not.toHaveBeenCalled()
+  f.daemon.status(original.agentId, 'running', false)
+  await f.adapter.reconcile()
+  expect(f.adapter.state.get('retirement', original.agentId)).toBeTruthy()
+  expect(cancel).not.toHaveBeenCalled(); expect(archive).not.toHaveBeenCalled()
+  expect(f.daemon.snapshots.get(original.agentId)?.status).toBe('running')
+  f.daemon.status(original.agentId, 'idle', false)
+  await f.adapter.reconcile()
+  expect(f.daemon.archived).toEqual([original.agentId])
+  expect(f.adapter.state.get('retirement', original.agentId)).toBeUndefined()
+})
+
+it('coalesces concurrent creation of the same top-level session', async () => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon)
+  const input = { sessionId: 'concurrent-session', workspaceId: join(f.root, 'concurrent-session'), agentPreset: 'dsh-superagent-worker' }
+  await Promise.all([f.adapter.context.sessionController.create(input), f.adapter.context.sessionController.create(input)])
+  const binding = f.adapter.binding(input.sessionId)
+  expect(daemon.creates).toHaveLength(2)
+  expect(daemon.workspaceCreates).toHaveLength(2)
+  expect(daemon.creates[1]!.workspaceId).toBe(binding.workspaceId)
+  expect(daemon.projects.size).toBe(1)
+})
+
+it('inherits the parent workspace and caller identity for children and grandchildren without new workspaces', async () => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), { owner } = await f.acceptedTicket(), parent = f.adapter.binding(owner)
+  const before = daemon.workspaceCreates.length
+  await f.adapter.createChild(parent, { prompt: 'Inspect the fixture evidence' })
+  const child = f.adapter.children(owner)[0]!
+  await f.adapter.createChild(child, { prompt: 'Check the same evidence' })
+  const grandchild = f.adapter.children(child.id)[0]!
+  for (const [binding, caller] of [[child, parent], [grandchild, child]] as const) {
+    expect(binding).toMatchObject({ projectId, workspaceId: parent.workspaceId })
+    expect(daemon.creates.find(input => input.agentId === binding.agentId)).toMatchObject({ callerAgentId: caller.agentId, workspaceId: parent.workspaceId, cwd: parent.cwd })
+  }
+  expect(daemon.workspaceCreates).toHaveLength(before)
+  expect(daemon.workspaces.size).toBe(2)
+  expect(daemon.projects.size).toBe(1)
+})
+
+it.each([false, true])('replays an unconfirmed legacy child with its original caller-only creation fingerprint (configured Project: %s)', async configured => {
+  const daemon = configured ? sharedDaemon() : new TestDaemon(), options = configured ? { projectId } : {}
+  const f = await open(options, daemon), { owner } = await f.acceptedTicket(), parent = f.adapter.binding(owner)
+  const create = daemon.client.createAgent
+  let reservation: Binding | undefined, execution: OwnedExecution | undefined
+  let remote: Awaited<ReturnType<typeof create>> | undefined
+  vi.spyOn(daemon.client, 'createAgent').mockImplementationOnce(async input => {
+    const child = f.adapter.children(owner)[0]!
+    reservation = { ...child, workspaceId: undefined, projectId: undefined, creationTitle: undefined }
+    execution = f.adapter.state.list('execution').find(row => row.childAlias === child.id)
+    const { workspaceId: _workspaceId, ...legacyIntent } = input
+    remote = await create(legacyIntent)
+    return remote
+  })
+  await f.adapter.createChild(parent, { prompt: 'Create a legacy caller-only receipt' })
+  const child = f.adapter.children(owner)[0]!
+  expect(reservation).toMatchObject({ agentId: child.agentId, createdRemote: false, contextRevision: expect.any(String) })
+  expect(reservation?.workspaceId).toBeUndefined()
+  expect(execution?.state).toBe('reserved')
+  expect(remote?.workspaceId).toBe(parent.workspaceId)
+  const first = daemon.creates.find(input => input.agentId === child.agentId)!
+  expect(first).not.toHaveProperty('workspaceId')
+  expect(first.callerAgentId).toBe(parent.agentId)
+  await f.close(); fixture = undefined
+  // Restore the exact pre-confirmation boundary of an older binary after the daemon committed its receipt.
+  const state = new RuntimeState(join(f.root, 'paseo.sqlite'))
+  try {
+    state.put('binding', child.id, reservation!)
+    state.put('execution', execution!.id, execution!)
+    for (const row of state.list('delivery', child.id)) state.delete('delivery', row.id)
+    for (const event of state.list('event', child.id)) state.delete('event', `${child.id}:${event.seq}`)
+  } finally { state.close() }
+  daemon.snapshots.set(child.agentId, remote!)
+  daemon.history.set(child.agentId, [])
+  fixture = await managedFixture(options, f.root, daemon)
+  await fixture.runtime.idle()
+  const attempts = daemon.creates.filter(input => input.agentId === child.agentId)
+  expect(attempts).toEqual([first, first])
+  expect(attempts[1]).not.toHaveProperty('workspaceId')
+  expect(fixture.adapter.binding(child.id)).toMatchObject({ agentId: child.agentId, createdRemote: true, workspaceId: parent.workspaceId, ...configured ? { projectId } : {} })
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+})
+
+type ChildReservation = { child: Binding; execution: OwnedExecution }
+
+async function captureUnconfirmedChild(f: ManagedFixture, parent: Binding, committed: boolean): Promise<ChildReservation> {
+  const create = f.daemon.client.createAgent
+  let reservation!: ChildReservation
+  const lost = vi.spyOn(f.daemon.client, 'createAgent').mockImplementationOnce(async input => {
+    const state = new RuntimeState(join(f.root, 'paseo.sqlite'))
+    try {
+      const child = state.list('binding').find(binding => binding.agentId === input.agentId)!
+      const execution = state.list('execution').find(row => row.childAlias === child.id)!
+      reservation = { child, execution }
+      expect(child).toMatchObject({ parent: parent.id, createdRemote: false, contextRevision: expect.any(String) })
+      expect(execution.state).toBe('reserved')
+    } finally { state.close() }
+    if (committed) await create(input)
+    throw new Error('Injected child creation response loss')
+  })
+  try {
+    await expect(f.adapter.createChild(parent, { prompt: 'Child interrupted before local confirmation' })).rejects.toThrow('Injected child creation response loss')
+  } finally { lost.mockRestore() }
+  return reservation
+}
+
+function restoreChildReservation(state: RuntimeState, { child, execution }: ChildReservation): void {
+  // Restore the committed pre-confirmation ledger of a process that stopped before its error cleanup ran.
+  state.atomic(() => {
+    state.put('binding', child.id, child)
+    state.put('execution', execution.id, execution)
+  })
+}
+
+async function shutDownWithUnconfirmedChild(f: ManagedFixture, reservation: ChildReservation): Promise<void> {
+  await f.close(); fixture = undefined
+  const state = new RuntimeState(join(f.root, 'paseo.sqlite'))
+  try { restoreChildReservation(state, reservation) } finally { state.close() }
+}
+
+async function childParent(f: ManagedFixture): Promise<Binding> {
+  // No ticket reassignment or shutdown drain can mask the adapter's recovery of this worker's child.
+  const id = 'child-parent'
+  await f.adapter.context.sessionController.create({ sessionId: id, workspaceId: join(f.root, id), agentPreset: 'dsh-superagent-worker' })
+  return f.adapter.binding(id)
+}
+
+function waitForOwnedChildren(f: ManagedFixture, parent: Binding): Promise<boolean> {
+  const agent = f.adapter.agent(parent.id)
+  const subagents = f.adapter.context.get('subagents') as { waitForChildren(parent: typeof agent): Promise<boolean> }
+  return subagents.waitForChildren(agent)
+}
+
+function expectClosedReservation(f: ManagedFixture, { child, execution }: ChildReservation): void {
+  expect(f.adapter.binding(child.id)).toMatchObject({ agentId: child.agentId, createdRemote: false, closed: true, status: 'closed' })
+  expect(f.adapter.state.get('execution', execution.id)).toMatchObject({ state: 'killed', failure: 'provider-closed', cleanupPending: false, endedAt: expect.any(String) })
+  expect(f.adapter.context.agents.has(child.id)).toBe(false)
+}
+
+it('recovers an unconfirmed child whose completed creation receipt points to a deleted agent', async () => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), parent = await childParent(f)
+  const reservation = await captureUnconfirmedChild(f, parent, true), { child, execution } = reservation
+  const original = daemon.creates.find(input => input.agentId === child.agentId)!
+  expect(daemon.snapshots.has(child.agentId)).toBe(true)
+  await shutDownWithUnconfirmedChild(f, reservation)
+  daemon.snapshots.delete(child.agentId); daemon.history.delete(child.agentId)
+  const timeline = vi.spyOn(daemon.client, 'fetchAgentTimeline'), archive = vi.spyOn(daemon.client, 'archiveAgent')
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expectClosedReservation(fixture, reservation)
+  expect(daemon.creates.filter(input => input.agentId === child.agentId)).toEqual([original, original])
+  expect(await waitForOwnedChildren(fixture, parent)).toBe(false)
+  await fixture.adapter.reconcile()
+  expect(fixture.adapter.state.get('execution', execution.id)?.notification).toBe('delivered')
+  expect(daemon.sent.filter(row => row.agentId === parent.agentId && row.text.includes('provider-closed'))).toHaveLength(1)
+  expect(fixture.adapter.agent(parent.id).status).toBe('running')
+  expect(timeline).not.toHaveBeenCalledWith(child.agentId, expect.anything())
+  expect(archive).not.toHaveBeenCalledWith(child.agentId)
+})
+
+it.each(['archived', 'closed'] as const)('recovers an unconfirmed child with a remotely %s snapshot before replaying creation', async disposition => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), parent = await childParent(f)
+  const reservation = await captureUnconfirmedChild(f, parent, true), { child, execution } = reservation
+  await shutDownWithUnconfirmedChild(f, reservation)
+  const remote = daemon.snapshots.get(child.agentId)!
+  daemon.snapshots.set(child.agentId, { ...remote, status: 'closed', archivedAt: disposition === 'archived' ? remote.archivedAt : undefined })
+  daemon.history.delete(child.agentId)
+  const timeline = vi.spyOn(daemon.client, 'fetchAgentTimeline'), archive = vi.spyOn(daemon.client, 'archiveAgent')
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expectClosedReservation(fixture, reservation)
+  expect(daemon.creates.filter(input => input.agentId === child.agentId)).toHaveLength(1)
+  expect(await waitForOwnedChildren(fixture, parent)).toBe(false)
+  await fixture.adapter.reconcile()
+  expect(fixture.adapter.state.get('execution', execution.id)?.notification).toBe('delivered')
+  expect(daemon.sent.filter(row => row.agentId === parent.agentId && row.text.includes('provider-closed'))).toHaveLength(1)
+  expect(fixture.adapter.agent(parent.id).status).toBe('running')
+  expect(timeline).not.toHaveBeenCalledWith(child.agentId, expect.anything())
+  expect(archive).not.toHaveBeenCalledWith(child.agentId)
+})
+
+it('creates an unconfirmed child normally after restart when no remote creation request was sent', async () => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), parent = await childParent(f)
+  const reservation = await captureUnconfirmedChild(f, parent, false), { child, execution } = reservation
+  expect(await daemon.client.fetchAgent(child.agentId)).toBeNull()
+  expect(daemon.creates.some(input => input.agentId === child.agentId)).toBe(false)
+  await shutDownWithUnconfirmedChild(f, reservation)
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  const confirmed = fixture.adapter.binding(child.id)
+  expect(confirmed).toMatchObject({ agentId: child.agentId, workspaceId: parent.workspaceId, createdRemote: true })
+  expect(confirmed.closed).toBeUndefined()
+  expect(daemon.creates.filter(input => input.agentId === child.agentId)).toMatchObject([{ idempotencyKey: `superagent:${child.agentId}`, callerAgentId: parent.agentId }])
+  expect(daemon.snapshots.has(child.agentId)).toBe(true)
+  expect(fixture.adapter.state.get('execution', execution.id)?.state).toBe('reserved')
+})
+
+it('settles a deleted unconfirmed child during a live ensure and preserves unknown creation failures', async () => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), { owner } = await f.acceptedTicket(), parent = f.adapter.binding(owner)
+  const reservation = await captureUnconfirmedChild(f, parent, true), { child, execution } = reservation
+  restoreChildReservation(f.adapter.state, reservation)
+  daemon.snapshots.delete(child.agentId); daemon.history.delete(child.agentId)
+  const waiting = track(waitForOwnedChildren(f, parent)), create = vi.spyOn(daemon.client, 'createAgent')
+  expect(waiting.settled).toBe(false)
+  for (const error of [new Error('Temporary network failure'), new Error('Previously created agent no longer exists (unverified)')]) {
+    create.mockRejectedValueOnce(error)
+    await expect(f.adapter.context.sessionController.resolveAgent(child.id)).rejects.toBe(error)
+    expect(f.adapter.binding(child.id).closed).toBeUndefined()
+    expect(f.adapter.state.get('execution', execution.id)?.state).toBe('reserved')
+    expect(waiting.settled).toBe(false)
+  }
+  await expect(f.adapter.context.sessionController.resolveAgent(child.id)).rejects.toThrow(/^Previously created agent no longer exists$/)
+  expectClosedReservation(f, reservation)
+  expect(await waiting.promise).toBe(true)
+  expect(f.adapter.state.get('execution', execution.id)?.notification).toBe('delivered')
+  expect(daemon.sent.filter(row => row.agentId === parent.agentId && row.text.includes('provider-closed'))).toHaveLength(1)
+  expect(await f.adapter.context.sessionController.resolveAgent(child.id)).toEqual({ error: { code: 'session/not-found' } })
+})
+
+it('settles a deleted unconfirmed child receipt before replacing its unavailable worker parent', async () => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), { owner } = await f.acceptedTicket(), parent = f.adapter.binding(owner)
+  const reservation = await captureUnconfirmedChild(f, parent, true), { child } = reservation
+  restoreChildReservation(f.adapter.state, reservation)
+  daemon.snapshots.delete(child.agentId); daemon.history.delete(child.agentId)
+  daemon.snapshots.delete(parent.agentId); daemon.history.delete(parent.agentId); daemon.workspaces.delete(parent.workspaceId!)
+  const waiting = track(waitForOwnedChildren(f, parent))
+  expect(waiting.settled).toBe(false)
+  await expect(f.adapter.context.sessionController.resolveAgent(owner)).resolves.toHaveProperty('agent')
+  expectClosedReservation(f, reservation)
+  expect(await waiting.promise).toBe(true)
+  expect(f.adapter.binding(owner).agentId).not.toBe(parent.agentId)
+  expect(daemon.creates.filter(input => input.agentId === child.agentId)).toHaveLength(2)
+})
+
+it.each(['deleted', 'archived'] as const)('settles an unloaded %s child, drains its owned work and wakes its waiting parent', async disposition => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), { owner } = await f.acceptedTicket(), parent = f.adapter.binding(owner)
+  await f.adapter.createChild(parent, { prompt: 'Child with independently owned work' })
+  const child = f.adapter.children(owner)[0]!
+  await f.adapter.createChild(child, { prompt: 'Nested child still running' })
+  const nested = f.adapter.children(child.id)[0]!
+  daemon.status(child.agentId, 'running')
+  await vi.waitFor(() => expect(f.adapter.state.list('execution').find(row => row.childAlias === child.id)?.state).toBe('running'))
+  const job = await f.adapter.jobs.start(child, 'sleep 30', {}, 0, true)
+  daemon.append(child.agentId, { type: 'assistant_message', text: 'Persisted partial child result' })
+  await f.sync(child.id)
+  const execution = f.adapter.state.list('execution').find(row => row.childAlias === child.id)!
+  const parentAgent = f.adapter.agent(owner), childAgent = f.adapter.agent(child.id)
+  daemon.status(parent.agentId, 'idle')
+  await vi.waitFor(() => expect(parentAgent.status).toBe('idle'))
+  const subagents = f.adapter.context.get('subagents') as { waitForChildren(parent: typeof parentAgent): Promise<boolean> }
+  const waiting = track(subagents.waitForChildren(parentAgent))
+  expect(waiting.settled).toBe(false)
+  f.adapter.context.agents.delete(child.id)
+  f.adapter.context.emit('agent/disposed', { agent: childAgent })
+  if (disposition === 'deleted') daemon.snapshots.delete(child.agentId)
+  else daemon.snapshots.set(child.agentId, { ...daemon.snapshots.get(child.agentId)!, status: 'closed', archivedAt: new Date().toISOString() })
+  daemon.history.delete(child.agentId)
+
+  const fetch = daemon.client.fetchAgent
+  const fault = vi.spyOn(daemon.client, 'fetchAgent').mockImplementation(async id => {
+    if (id === child.agentId) throw new Error('Temporary child fetch failure')
+    return fetch(id)
+  })
+  const cancel = vi.spyOn(daemon.client, 'cancelAgent'), archive = vi.spyOn(daemon.client, 'archiveAgent')
+  await expect(f.adapter.reconcile()).rejects.toThrow('Temporary child fetch failure')
+  expect(f.adapter.binding(child.id).closed).toBeUndefined()
+  expect(f.adapter.state.get('execution', execution.id)?.state).toBe('running')
+  expect(waiting.settled).toBe(false)
+  fault.mockRestore()
+  await f.adapter.reconcile()
+  await vi.waitFor(() => expect(waiting.settled).toBe(true))
+  expect(await waiting.promise).toBe(true)
+  expect(f.adapter.binding(child.id)).toMatchObject({ closed: true, status: 'closed' })
+  expect(f.adapter.binding(nested.id).closed).toBe(true)
+  expect(f.adapter.state.get('execution', String(job.job_id))?.state).toBe('killed')
+  expect(f.adapter.state.get('execution', execution.id)).toMatchObject({ state: 'killed', failure: 'provider-closed', cleanupPending: false, notification: 'delivered' })
+  expect(f.adapter.state.list('execution').filter(row => row.kind === 'child' && ['reserved', 'running', 'stopping'].includes(row.state))).toEqual([])
+  expect(cancel).not.toHaveBeenCalledWith(child.agentId)
+  expect(archive).not.toHaveBeenCalledWith(child.agentId)
+  const notified = daemon.sent.filter(row => row.agentId === parent.agentId && row.text.includes('provider-closed'))
+  expect(notified).toHaveLength(1)
+  expect(notified[0]?.text).toContain('Persisted partial child result')
+  expect(parentAgent.status).toBe('running')
+  await f.adapter.reconcile()
+  expect(daemon.sent.filter(row => row.agentId === parent.agentId && row.text.includes('provider-closed'))).toHaveLength(1)
+})
+
+it.each([false, true])('cleans a missing persisted child before recovering its parent after a restart (historical ticket: %s)', async historical => {
+  const f = await open(), { owner, ticket, trigger } = await f.acceptedTicket(), parent = f.adapter.binding(owner), daemon = f.daemon
+  const settings = f.runtime.store.settings()
+  f.runtime.store.saveSettings(SettingsSchema.parse({ ...settings, sources: { ...settings.sources,
+    feishu: { enabled: true, config: { chats: [{ chatId: CHAT, listen: 'all' }] } } } }))
+  await f.adapter.createChild(parent, { prompt: 'Child left in the ledger by an unclean shutdown' })
+  const child = f.adapter.children(owner)[0]!, execution = f.adapter.state.list('execution').find(row => row.childAlias === child.id)!
+  if (historical) {
+    f.runtime.engine.report(ticket.id, { state: 'ready', summary: 'Finished' })
+    await f.runtime.idle()
+    expect(f.runtime.store.tickets.get(ticket.id)?.ended).toBeTruthy()
+  }
+  await f.close(); fixture = undefined
+  const state = new RuntimeState(join(f.root, 'paseo.sqlite'))
+  try {
+    state.put('binding', child.id, child)
+    state.put('execution', execution.id, { ...execution, state: 'stopping', cleanupPending: true })
+  } finally { state.close() }
+  daemon.archiveProject(daemon.workspaces.get(parent.workspaceId!)!.projectId, true)
+  daemon.workspaces.delete(parent.workspaceId!)
+  daemon.history.delete(child.agentId)
+  daemon.addProject(projectId)
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  await fixture.runtime.idle()
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expect(fixture.adapter.context.agents.has(child.id)).toBe(false)
+  expect(fixture.adapter.binding(child.id)).toMatchObject({ closed: true, status: 'closed' })
+  expect(fixture.adapter.state.get('execution', execution.id)).toMatchObject({ state: 'killed', failure: 'provider-closed', cleanupPending: false })
+  if (historical) {
+    expect(fixture.adapter.context.agents.has(owner)).toBe(false)
+    expect(fixture.adapter.binding(owner).agentId).toBe(parent.agentId)
+    const followup = feishu(`resume-child-${Date.now()}`, '@bot Continue the same ticket', { root_id: trigger.meta.messageId })
+    expect(fixture.runtime.receive(followup)).toBe('stored')
+    await fixture.runtime.idle()
+  }
+  const recovered = fixture.adapter.binding(owner)
+  expect(recovered).toMatchObject({ projectId, createdRemote: true, ticketId: ticket.id })
+  expect(recovered.agentId).not.toBe(parent.agentId)
+  expect(daemon.sent.some(row => row.agentId === recovered.agentId && row.text.includes(ticket.title))).toBe(true)
+  await fixture.adapter.reconcile()
+  expect(fixture.adapter.state.get('execution', execution.id)?.notification).toBe('discarded')
+  expect(daemon.creates.filter(input => input.agentId === child.agentId)).toHaveLength(1)
+})
+
+it.each([false, true])('restores a live legacy worker after its old Project is removed (agent record deleted: %s)', async deleteAgents => {
+  const f = await open(), { owner, ticket } = await f.acceptedTicket(), original = f.adapter.binding(owner), daemon = f.daemon
+  const oldProject = daemon.workspaces.get(original.workspaceId!)!.projectId
+  const oldMain = f.adapter.binding(f.runtime.masterId)
+  await f.close(); fixture = undefined
+  daemon.archiveProject(oldProject, deleteAgents)
+  if (deleteAgents) { daemon.projects.delete(oldProject); daemon.workspaces.delete(original.workspaceId!) }
+  daemon.addProject(projectId)
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  await fixture.runtime.idle()
+  const current = fixture.adapter.binding(owner)
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expect(current).toMatchObject({ projectId, ticketId: ticket.id, cwd: original.cwd, profile: original.profile, createdRemote: true })
+  expect(current.agentId).not.toBe(original.agentId)
+  expect(current.workspaceId).not.toBe(original.workspaceId)
+  expect(daemon.workspaces.get(current.workspaceId!)?.projectId).toBe(projectId)
+  expect(daemon.archived).toContain(oldMain.agentId)
+  expect(daemon.workspaceCreates).toHaveLength(2)
+  expect(daemon.workspaceCreates.every(input => input.source.kind === 'directory' && input.source.projectId === projectId)).toBe(true)
+  expect(daemon.projects.size).toBe(deleteAgents ? 2 : 3)
+  expect(existsSync(original.cwd)).toBe(true)
+  const before = daemon.creates.length
+  await fixture.adapter.context.sessionController.resolveAgent(owner)
+  expect(daemon.creates).toHaveLength(before)
+})
+
+it.each([false, true])('resends a same-ID first assignment to a replacement worker after holds is false (old receipt finished: %s)', async finished => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), { owner, ticket } = await f.acceptedTicket(), original = f.adapter.binding(owner)
+  const requestId = `assignment:${ticket.id}`, messageId = f.runtime.sessions.promptedId(requestId), id = `${owner}:${messageId}`
+  await f.sync(owner)
+  const old = f.adapter.state.get('delivery', id)!
+  expect(old.consumedAt).toBeTruthy()
+  if (finished) f.adapter.state.put('delivery', id, { ...old, finishedAt: new Date().toISOString() })
+  expect(await f.runtime.sessions.holds(owner, requestId)).toBe(true)
+  daemon.snapshots.delete(original.agentId)
+  daemon.workspaces.delete(original.workspaceId!)
+  expect(await f.runtime.sessions.holds(owner, requestId)).toBe(false)
+  const replacement = f.adapter.binding(owner), accepted = vi.fn(), text = JSON.stringify({ ticket_id: ticket.id, title: ticket.title, assignment: 'Restored full assignment' })
+  expect(replacement.agentId).not.toBe(original.agentId)
+  await Promise.all([f.runtime.sessions.prompt(owner, requestId, text, 'queue', undefined, accepted),
+    f.runtime.sessions.prompt(owner, requestId, text, 'queue', undefined, accepted)])
+  const current = f.adapter.state.get('delivery', id)!
+  expect(current.remoteId).not.toBe(old.remoteId)
+  expect(current.removedAt).toBeUndefined()
+  expect(current.finishedAt).toBeUndefined()
+  expect(current.acceptedAt).toBeTruthy()
+  expect(accepted).toHaveBeenCalledTimes(2)
+  const sends = daemon.sent.filter(row => row.agentId === replacement.agentId && row.messageId === current.remoteId)
+  expect(sends).toHaveLength(1)
+  expect(sends[0]?.text).toContain(text)
+  const events = (await f.sync(owner)).events.filter(event => event.type === 'user/message' && event.data.id === messageId)
+  expect(events).toHaveLength(2)
+  expect(f.adapter.state.get('delivery', id)?.consumedAt).toBeTruthy()
+  expect(await f.runtime.sessions.holds(owner, requestId)).toBe(true)
+  await f.runtime.sessions.prompt(owner, requestId, text, 'queue')
+  expect(daemon.sent.filter(row => row.agentId === replacement.agentId && row.messageId === current.remoteId)).toHaveLength(1)
+})
+
+it('delivers the first pending assignment through the executor after replacing a worker whose prior launch ACK was lost', async () => {
+  const f = await open(), { owner, ticket } = await f.acceptedTicket(), original = f.adapter.binding(owner), daemon = f.daemon
+  const requestId = `assignment:${ticket.id}`, messageId = f.runtime.sessions.promptedId(requestId), id = `${owner}:${messageId}`
+  await f.sync(owner)
+  const old = f.adapter.state.get('delivery', id)!
+  expect(old.consumedAt).toBeTruthy()
+  await f.close(); fixture = undefined
+  // The transport receipt and transcript survived, but the domain transaction acknowledging the first assignment did not.
+  const store = new Store(join(f.root, 'orchestrator.sqlite'))
+  try {
+    const saved = store.tickets.get(ticket.id)!, assignment = latestAssignment(saved)!
+    store.tickets.save({ ...saved, assignments: [{ ...assignment, state: 'pending', startedAt: undefined, idleAt: undefined, report: undefined }] })
+  } finally { store.close() }
+  daemon.archiveProject(daemon.workspaces.get(original.workspaceId!)!.projectId, true)
+  daemon.workspaces.delete(original.workspaceId!)
+  daemon.addProject(projectId)
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  await fixture.runtime.idle()
+  const replacement = fixture.adapter.binding(owner), current = fixture.adapter.state.get('delivery', id)!
+  expect(replacement.agentId).not.toBe(original.agentId)
+  expect(latestAssignment(fixture.runtime.store.tickets.get(ticket.id)!)).toMatchObject({ id: latestAssignment(ticket)!.id, state: 'running' })
+  expect(current.remoteId).not.toBe(old.remoteId)
+  expect(current.acceptedAt).toBeTruthy()
+  expect(daemon.sent.filter(row => row.agentId === replacement.agentId && row.messageId === current.remoteId)).toMatchObject([
+    { text: expect.stringContaining(`"title":"${ticket.title}"`) },
+  ])
+  await fixture.sync(owner)
+  expect(fixture.adapter.state.get('delivery', id)?.consumedAt).toBeTruthy()
+  expect(await fixture.runtime.sessions.holds(owner, requestId)).toBe(true)
+})
+
+it('requeues an accepted but unread ticket input to the replacement worker with a fresh remote receipt', async () => {
+  const f = await open(), { owner, ticket, trigger } = await f.acceptedTicket(), original = f.adapter.binding(owner), daemon = f.daemon
+  await f.sync(owner)
+  daemon.exposeInput = false
+  const more = feishu('replacement-unread', '@bot Unread input for the replacement worker', { root_id: trigger.meta.messageId })
+  f.runtime.receive(more); await f.runtime.idle()
+  expect(await (await f.rpc(f.runtime.masterId, 'tool', { name: 'orchestrator_route', args: { decisions: [{ kind: 'attach', trigger_id: more.id, ticket_id: ticket.id }] } })).json()).not.toHaveProperty('isError')
+  await f.runtime.idle()
+  const input = f.runtime.store.tickets.get(ticket.id)!.inputs.find(input => input.kind === 'trigger' && input.triggerId === more.id)!
+  const id = `${owner}:${f.runtime.sessions.promptedId(input.id)}`, old = f.adapter.state.get('delivery', id)!
+  expect(input).toMatchObject({ deliveredTo: original.assignmentId, readAt: null })
+  expect(old.acceptedAt).toBeTruthy(); expect(old.consumedAt).toBeUndefined()
+  await f.close(); fixture = undefined
+  daemon.archiveProject(daemon.workspaces.get(original.workspaceId!)!.projectId, true)
+  daemon.workspaces.delete(original.workspaceId!)
+  daemon.addProject(projectId)
+  daemon.exposeInput = true
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  await fixture.runtime.idle()
+  const replacement = fixture.adapter.binding(owner), current = fixture.adapter.state.get('delivery', id)!
+  expect(replacement.agentId).not.toBe(original.agentId)
+  expect(current.remoteId).not.toBe(old.remoteId)
+  expect(current).toMatchObject({ assignmentId: replacement.assignmentId, generation: replacement.generation, acceptedAt: expect.any(String) })
+  expect(current.removedAt).toBeUndefined()
+  expect(daemon.sent.filter(row => row.agentId === replacement.agentId && row.messageId === current.remoteId)).toMatchObject([
+    { text: expect.stringContaining(more.id) },
+  ])
+  await fixture.sync(owner)
+  await vi.waitFor(() => expect(fixture!.runtime.store.tickets.get(ticket.id)!.inputs.find(row => row.id === input.id)).toMatchObject({ deliveredTo: replacement.assignmentId, readAt: expect.any(String) }))
+  expect(fixture.runtime.store.tickets.get(ticket.id)!.undelivered).not.toContain(input.id)
+  expect(fixture.adapter.state.get('delivery', id)?.consumedAt).toBeTruthy()
+  expect(daemon.sent.filter(row => row.messageId === old.remoteId)).toHaveLength(1)
+})
+
+it('keeps a deleted historical worker dormant at startup, then rebuilds it in the selected Project when its ticket resumes', async () => {
+  const f = await open(), settings = f.runtime.store.settings()
+  f.runtime.store.saveSettings(SettingsSchema.parse({ ...settings, sources: { ...settings.sources,
+    feishu: { enabled: true, config: { chats: [{ chatId: CHAT, listen: 'all' }] } } } }))
+  const { owner, ticket, trigger } = await f.acceptedTicket(), original = f.adapter.binding(owner), daemon = f.daemon
+  expect(await (await f.rpc(owner, 'tool', { name: 'orchestrator_report', args: { state: 'ready', summary: 'Finished' } })).json()).not.toHaveProperty('isError')
+  await f.runtime.idle()
+  expect(f.runtime.store.tickets.get(ticket.id)?.ended).toBeTruthy()
+  const history = (await f.sync(owner)).events
+  await f.close(); fixture = undefined
+  daemon.archiveProject(daemon.workspaces.get(original.workspaceId!)!.projectId, true)
+  daemon.addProject(projectId)
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expect(fixture.adapter.binding(owner).agentId).toBe(original.agentId)
+  expect(fixture.adapter.context.agents.has(owner)).toBe(false)
+  expect((await fixture.sync(owner)).events).toEqual(history)
+  expect(daemon.workspaceCreates).toHaveLength(1)
+  expect(fixture.runtime.store.threads.get(threadKey(trigger.threads[0]!))?.subscriptions).toContain(ticket.id)
+  expect(fixture.runtime.store.settings().policy.sources.feishu?.allowed).toContainEqual(expect.objectContaining({ id: MEMBER }))
+  expect(fixture.runtime.sources.scope(trigger).listened).toBe(true)
+  expect(settingsPolicy(fixture.runtime.store.settings(), fixture.runtime.sources).revalidate(ticket.mandate)).toBe(true)
+  const followup = feishu(`restore-${Date.now()}`, '@bot Please continue the ticket', { root_id: trigger.meta.messageId })
+  expect(fixture.runtime.receive(followup)).toBe('stored')
+  expect(fixture.runtime.store.triggers.disposition(followup.id)?.fanout).toContain(ticket.id)
+  await fixture.runtime.idle()
+  expect(fixture.runtime.store.tickets.get(ticket.id)?.ended).toBeUndefined()
+  const restored = fixture.adapter.binding(owner)
+  expect(restored).toMatchObject({ projectId, cwd: original.cwd, ticketId: ticket.id, createdRemote: true })
+  expect(restored.agentId).not.toBe(original.agentId)
+  expect(restored.workspaceId).not.toBe(original.workspaceId)
+  expect(daemon.sent.some(row => row.agentId === restored.agentId && row.text.includes(`\"title\":\"${ticket.title}\"`))).toBe(true)
+  expect(daemon.workspaceCreates).toHaveLength(2)
+  expect(daemon.projects.size).toBe(3)
+})
+
+it('does not replace a legacy worker on a transport error or a missing agent in a still-active workspace', async () => {
+  const f = await open(), { owner } = await f.acceptedTicket(), original = f.adapter.binding(owner), daemon = f.daemon
+  await f.close(); fixture = undefined
+  daemon.addProject(projectId)
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  await fixture.runtime.idle()
+  const fetch = vi.spyOn(daemon.client, 'fetchAgent').mockRejectedValueOnce(new Error('Temporary daemon failure'))
+  await expect(fixture.adapter.context.sessionController.resolveAgent(owner)).rejects.toThrow('Temporary daemon failure')
+  fetch.mockRestore()
+  const snapshot = daemon.snapshots.get(original.agentId)!
+  daemon.snapshots.delete(original.agentId)
+  try { await expect(fixture.adapter.context.sessionController.resolveAgent(owner)).rejects.toThrow('refusing to clone') }
+  finally { daemon.snapshots.set(original.agentId, snapshot) }
+  expect(fixture.adapter.binding(owner).agentId).toBe(original.agentId)
+  expect(daemon.workspaceCreates).toHaveLength(1)
+  expect(daemon.projects.size).toBe(3)
+})
+
+it.each(['missing', 'archived'] as const)('fails closed with an explicit main problem for a %s configured Project', async state => {
+  const daemon = new TestDaemon()
+  if (state === 'archived') { daemon.addProject(projectId); daemon.archiveProject(projectId) }
+  const f = await open({ projectId }, daemon)
+  expect(f.runtime.health.runtime).toMatchObject({ state: 'error', detail: expect.stringContaining(`Configured Paseo project "${projectId}" was not found or is archived`) })
+  await expect(f.adapter.context.sessionController.resolveAgent(f.runtime.masterId)).rejects.toThrow('was not found or is archived')
+  expect(f.adapter.binding(f.runtime.masterId).createdRemote).toBe(false)
+  expect(daemon.workspaceCreates).toHaveLength(0)
+  expect(daemon.creates).toHaveLength(0)
+  expect(daemon.projects.size).toBe(state === 'archived' ? 1 : 0)
+})
+
+it('does not launch a cwd-only agent after an unsuccessful workspace response', async () => {
+  const daemon = sharedDaemon()
+  vi.spyOn(daemon.client, 'createWorkspace').mockResolvedValueOnce({ workspace: null, error: 'Archived project', errorCode: 'archived_project', requestId: 'fixture', setupTerminalId: null })
+  const f = await open({ projectId }, daemon)
+  expect(f.runtime.health.runtime).toMatchObject({ state: 'error', detail: expect.stringContaining(projectId) })
+  expect(f.adapter.binding(f.runtime.masterId).workspaceId).toBeUndefined()
+  expect(daemon.creates).toHaveLength(0)
+  expect(daemon.workspaces.size).toBe(0)
+  expect(daemon.projects.size).toBe(1)
+})
+
+it('reports a missing target Project during legacy migration without retiring the working orchestrator', async () => {
+  const f = await open(), owner = f.runtime.masterId, original = f.adapter.binding(owner), daemon = f.daemon
+  await f.close(); fixture = undefined
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.runtime.health.runtime).toMatchObject({ state: 'error', detail: expect.stringContaining(projectId) })
+  expect(fixture.adapter.binding(owner)).toMatchObject({ agentId: original.agentId, workspaceId: original.workspaceId })
+  expect(daemon.creates).toHaveLength(1)
+  expect(daemon.workspaceCreates).toHaveLength(0)
+  expect(daemon.archived).toEqual([])
+})
+
+it('preserves cwd-only top-level creation when no Project is configured', async () => {
+  const daemon = new TestDaemon(), list = vi.spyOn(daemon.client, 'listProjects'), f = await open({}, daemon)
+  const { owner } = await f.acceptedTicket(), worker = f.adapter.binding(owner)
+  expect(f.adapter.binding(f.runtime.masterId).projectId).toBeUndefined()
+  expect(worker.projectId).toBeUndefined()
+  expect(daemon.creates).toHaveLength(2)
+  for (const input of daemon.creates) { expect(input).not.toHaveProperty('workspaceId'); expect(input.cwd).toBeTruthy() }
+  expect(list).not.toHaveBeenCalled()
+  expect(daemon.workspaceCreates).toEqual([])
+  expect(daemon.projects.size).toBe(2)
+  await f.adapter.createChild(worker, { prompt: 'Reuse the existing caller workspace' })
+  expect(daemon.creates[2]).toMatchObject({ callerAgentId: worker.agentId, workspaceId: worker.workspaceId })
+  expect(daemon.workspaces.size).toBe(2)
+  expect(daemon.workspaceCreates).toEqual([])
+})
 
 it('creates one visible fixed agent, launches the selected Profile and exposes only the application tools for its role', async () => {
   const f = await open(), owner = f.runtime.masterId, binding = f.adapter.binding(owner)

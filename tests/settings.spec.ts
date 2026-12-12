@@ -4,6 +4,10 @@ import { UserError } from '../src/core/index.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { Setup } from '../src/app/setup.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
+import { policyHistory } from '../src/app/settings-history.ts'
+import { Store } from '../src/app/store.ts'
+import { policyVersion } from '../src/policy.ts'
+import { join } from 'node:path'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
 let h: Host | undefined
@@ -14,6 +18,53 @@ function deferred<T>() {
   return { promise, resolve }
 }
 const model = { profileId: 'worker', name: 'Worker Profile', provider: 'worker-provider', model: 'worker-model' }
+const investigation = { profileId: 'investigator', name: 'Investigation Profile', provider: 'pi', model: 'investigation-model' }
+
+it('validates both executor Profiles, persists only canonical references, rejects unavailable investigations and allows clearing', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const revision = () => store.blockRevision('executor')
+  const catalog = vi.fn(async () => ({ profiles: [{ ...model, available: true }, { ...investigation, available: true },
+    { ...investigation, profileId: 'offline', available: false }], failures: [] }))
+  Object.assign(h.controller, { modelCatalog: catalog })
+  const version = policyVersion(store.settings())
+  const save = (patch: Record<string, unknown>) => settings.save('executor', { ...store.settings().executor, ...patch }, revision(), 'panel')
+  const selected = { profileId: investigation.profileId, name: investigation.name }
+  await expect(save({ model: { ...model, name: 'stale worker' }, investigationModel: { ...investigation, name: 'stale investigator' } }))
+    .resolves.toMatchObject({ saved: true, policy_changed: false, restarting: false })
+  const saved = store.settings()
+  expect(saved.executor.model).toEqual({ profileId: model.profileId, name: model.name })
+  expect(saved.executor.investigationModel).toEqual(selected)
+  const persisted = new Store(join(h.directory, 'orchestrator.sqlite'))
+  try { expect(persisted.settings()).toEqual(saved) } finally { persisted.close() }
+  expect(policyHistory(store, h.runtime.sources, version).items[0]!.changes)
+    .toContainEqual({ code: 'investigationProfile', from: undefined, to: investigation.name })
+  const savedRevision = revision()
+  for (const profileId of ['missing', 'offline']) {
+    await expect(save({ investigationModel: { profileId, name: 'Unavailable' }, maxWorkers: 9 }))
+      .rejects.toMatchObject({ code: 'profileUnavailable', values: { block: 'executor' } })
+    expect(revision()).toBe(savedRevision)
+    expect(store.settings()).toEqual(saved)
+  }
+  catalog.mockClear()
+  await expect(save({ investigationModel: null })).resolves.toMatchObject({ saved: true, policy_changed: false, restarting: false })
+  expect(catalog).not.toHaveBeenCalled()
+  expect(store.settings().executor).toEqual({ ...saved.executor, investigationModel: null })
+  expect(policyVersion(store.settings())).toBe(version)
+})
+
+it('rejects an investigation Profile save if the executor revision changes during catalog validation', async () => {
+  h = await startRuntime()
+  const { settings, store } = h.runtime
+  const check = deferred<unknown>()
+  Object.assign(h.controller, { modelCatalog: vi.fn(() => check.promise) })
+  const executor = store.settings().executor, revision = store.blockRevision('executor')
+  const pending = settings.save('executor', { ...executor, investigationModel: investigation }, revision, 'panel')
+  await settings.save('executor', { ...executor, maxWorkers: 2 }, revision, 'panel')
+  check.resolve({ profiles: [{ ...investigation, available: true }], failures: [] })
+  await expect(pending).rejects.toThrow(SettingsConflict)
+  expect(store.settings().executor).toEqual({ ...executor, maxWorkers: 2 })
+})
 
 it('refuses a save of a block that another save changed during its model or account check, and saves nothing of it', async () => {
   h = await startRuntime()

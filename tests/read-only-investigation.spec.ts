@@ -77,6 +77,28 @@ describe('inferred read-only investigation admission', () => {
     expect(message).toContain('any managed child must not edit code')
     expect(message).toContain('separate authorization')
   })
+  it('freezes only the configured investigation Profile on new investigation executions', () => {
+    const ticket: Ticket = { id: '0123456789abcdef', title: 'Investigation', decisionId: 'decision',
+      createdAt: '', updatedAt: '', channels: [], assignments: [], inputs: [], undelivered: [],
+      origin: { triggerId: 'origin', triggerIds: ['origin'] }, mandate: {
+        strength: 'inferred', policyVersion: 'v1', scope: 'Read only', basis: { ...basis, rules: [RULE] }, actor: operator.actor,
+      } }
+    const outcome = { kind: 'accept' as const, title: ticket.title, scope: 'Read only', reason: 'fixture', name: 'investigate-ci' }
+    const cfg = settings()
+    cfg.executor.model = { profileId: 'builder', name: 'Builder' }
+    expect(ticketExecution(ticket, outcome, cfg, '/state')).not.toHaveProperty('profile')
+    const profile = { profileId: 'investigator', name: 'Investigator' }
+    cfg.executor.investigationModel = { ...profile }
+    const execution = ticketExecution(ticket, outcome, cfg, '/state')
+    expect(execution).toMatchObject({ profile, directory: '/state/investigations/investigate-ci-0123456789ab' })
+    const normal = { ...ticket, mandate: { ...ticket.mandate, basis: { ...basis, rules: ['copy'] } } }
+    expect(ticketExecution(normal, outcome, cfg, '/state')).not.toHaveProperty('profile')
+    cfg.executor.investigationModel.name = 'Renamed'
+    expect(execution.profile).toEqual(profile)
+    cfg.executor.investigationModel = null
+    expect(execution.profile).toEqual(profile)
+    expect(ticketExecution(ticket, outcome, cfg, '/state')).not.toHaveProperty('profile')
+  })
   it('fails closed if a stored mandate attempts to mix the reserved investigation rule with a coding rule', () => {
     const ticket: Ticket = { id: '0123456789abcdef', title: 'Mixed', decisionId: 'decision',
       createdAt: '', updatedAt: '', channels: [], assignments: [], inputs: [], undelivered: [],

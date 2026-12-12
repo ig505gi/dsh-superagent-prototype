@@ -161,10 +161,14 @@ export class Settings {
     const candidate = rules.merge(current, parsed, id)
     const model = block === 'eval' ? candidate.eval.model : block === 'executor' ? candidate.executor.model : null
     const previous = block === 'eval' ? current.eval.model : block === 'executor' ? current.executor.model : null
-    if (model && JSON.stringify(model) !== JSON.stringify(previous)) {
+    const selections = [{ field: 'model', selection: model, prior: previous }]
+    if (block === 'executor') selections.push({ field: 'investigationModel',
+      selection: candidate.executor.investigationModel, prior: current.executor.investigationModel })
+    for (const { field, selection, prior } of selections) {
+      if (!selection || JSON.stringify(selection) === JSON.stringify(prior)) continue
       try {
-        const profile = await resolveRoleModel(this.host.context, model.profileId)
-        parsed = { ...candidate[block === 'eval' ? 'eval' : 'executor'], model: { profileId: profile.profileId, name: profile.name } }
+        const profile = await resolveRoleModel(this.host.context, selection)
+        parsed = { ...parsed as object, [field]: { profileId: profile.profileId, name: profile.name } }
         this.host.context.runtime?.invalidateProfile(profile.profileId)
       } catch (error) { throw new UserError('profileUnavailable', { block, error: error instanceof Error ? error.message : String(error) }) }
     }
@@ -180,6 +184,7 @@ export class Settings {
       const delivery = await sessions.delivery(`settings:${block}`)
       return { saved: true, revision: store.blockRevision(block), policy_changed: false, restarting: false, context_delivery: delivery }
     }
+    // Only clearing a required role Profile requires setup again; the optional investigation Profile falls back.
     const clearedProfile = this.host.context.runtime && (previous && !model)
     const restarting = setupChanged(old, settings) || !this.host.setup.configured() || !!clearedProfile
     const before = policyVersion(old), after = policyVersion(settings)

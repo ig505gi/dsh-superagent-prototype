@@ -2,6 +2,7 @@ import { appendFile, mkdir, mkdtemp, truncate, writeFile } from 'node:fs/promise
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { describe, expect, it, vi } from 'vitest'
+import { ProjectListResponseMessageSchema, WorkspaceCreateResponseSchema } from '@getpaseo/protocol/messages'
 import { Engine, MemoryRepositories, key, type Candidate, type OutboundMessage, type ReceiveResult, type Trigger } from '../src/core/index.ts'
 import { SettingsSchema, settingsPolicy } from '../src/policy.ts'
 import { apply, conversationMessage, notifyPaseoQuestions, paseoChannel, paseoKind, pollSession, receivePaseo, resolveSession } from '../src/sources/paseo.ts'
@@ -9,6 +10,43 @@ import { paseoNotification } from '../src/sources/paseo-channel.ts'
 import type { SourceContext } from '../src/sources/host.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
 import { triggerMessage } from '../src/executor/paseo.ts'
+import { TestDaemon } from './fixtures/paseo-runtime.ts'
+
+describe('Paseo project and workspace contracts', () => {
+  it('lists active projects by projectId and rejects unknown or archived explicit projects', async () => {
+    const daemon = new TestDaemon()
+    const active = daemon.addProject('prj_active')
+    daemon.addProject('prj_archived'); daemon.archiveProject('prj_archived')
+    const listed = ProjectListResponseMessageSchema.parse({ type: 'project.list.response', payload: await daemon.client.listProjects() }).payload
+    expect(listed.projects).toEqual([active])
+    for (const [projectId, errorCode] of [['prj_missing', 'unknown_project'], ['prj_archived', 'archived_project']] as const) {
+      const result = await daemon.client.createWorkspace({ source: { kind: 'directory', path: '/fixture/work', projectId } })
+      expect(result).toMatchObject({ workspace: null, error: expect.stringContaining(projectId), errorCode })
+    }
+    expect(daemon.workspaces.size).toBe(0)
+    expect(daemon.projects.size).toBe(2)
+  })
+
+  it('creates a fresh directory workspace unless an identical creation key is replayed', async () => {
+    const daemon = new TestDaemon()
+    daemon.addProject('prj_shared')
+    const source = { kind: 'directory' as const, path: '/fixture/work', projectId: 'prj_shared' }
+    const input = { source, idempotencyKey: 'superagent:workspace:agent:prj_shared' }
+    const first = WorkspaceCreateResponseSchema.parse({ type: 'workspace.create.response', payload: await daemon.client.createWorkspace(input) }).payload
+    expect(first).toMatchObject({ error: null, workspace: { id: expect.any(String), projectId: source.projectId, workspaceDirectory: source.path } })
+    await daemon.client.setWorkspaceTitle(first.workspace!.id, 'Renamed after creation')
+    expect((await daemon.client.createWorkspace({ ...input, requestId: 'retry' })).workspace?.id).toBe(first.workspace!.id)
+    expect(await daemon.client.createWorkspace({ ...input, title: 'Different creation intent' })).toMatchObject({ workspace: null, error: 'workspace_request_key_conflict' })
+    const second = await daemon.client.createWorkspace({ source, idempotencyKey: 'different-agent' })
+    expect(second.workspace?.id).not.toBe(first.workspace!.id)
+    expect(daemon.workspaces.size).toBe(2)
+    expect(daemon.projects.size).toBe(1)
+    const agent = await daemon.client.createAgent({ agentId, provider: 'codex', cwd: source.path, workspaceId: first.workspace!.id })
+    expect(agent).toMatchObject({ workspaceId: first.workspace!.id, cwd: source.path })
+    await expect(daemon.client.createAgent({ agentId: sessionId, provider: 'codex', cwd: source.path, workspaceId: 'missing' })).rejects.toThrow('Workspace missing not found')
+    expect(daemon.workspaces.size).toBe(2)
+  })
+})
 
 const agentId = 'd070f3ad-19fa-4af3-a3f0-479ef668bc66', sessionId = '01a1afa8-27f4-7840-b65d-a427d651c4eb'
 const at = '2026-11-06T07:00:00.000Z'

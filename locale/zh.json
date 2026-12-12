@@ -2,5 +2,9 @@
   "meta": {
     "title": "Superagent",
     "description": "监听单个 GitHub 仓库，把获授权的请求转为 Ticket，并在各自的 DSH 会话中执行。"
-  }
+  },
+  "investigationProfile": "只读调查 Profile（可选）",
+  "investigationProfileHint": "新只读调查工单受理时记录所选 Profile，后续续做沿用此绑定。选择跟随默认执行器时使用执行器 Profile。",
+  "investigationProfileDefault": "跟随默认执行器",
+  "change.investigationProfile": "只读调查 Profile 从 {from} 改为 {to}"
 }

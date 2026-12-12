@@ -2,5 +2,9 @@
   "meta": {
     "title": "Superagent",
     "description": "Watch one GitHub repository, turn authorized requests into Tickets, and execute each in its own DSH Session."
-  }
+  },
+  "investigationProfile": "Read-only investigation Profile (optional)",
+  "investigationProfileHint": "A new read-only investigation records this Profile when accepted and uses it for follow-ups. Default uses the Executor Profile.",
+  "investigationProfileDefault": "Default executor",
+  "change.investigationProfile": "Investigation Profile changed from {from} to {to}"
 }

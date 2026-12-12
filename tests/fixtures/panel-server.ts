@@ -109,6 +109,7 @@ export interface PanelServer {
   down: boolean
   /** Count of responses not yet consumed by the client. */
   pending: number
+  models: ApiResponse<'GET models'>
   form?: DeploymentStore | undefined
   opened: string[]
   dropped: DroppedReply[]
@@ -253,6 +254,11 @@ function initial(): PanelServer {
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
     health: {}, down: false, pending: 0, opened: [], requests: [], headers: [], misuse: [], queued: new Set(), dropped: [], failing: [],
+    models: { failures: [], profiles: [
+      { profileId: 'code-profile', name: 'Repository work', provider: 'codex', model: 'worker-model', modeId: 'full-access', thinkingOptionId: 'high', available: true },
+      { profileId: 'review-profile', name: 'Review', provider: 'pi', available: false },
+      { profileId: 'investigation-profile', name: 'Investigation', provider: 'pi', model: 'investigation-model', available: true },
+    ] },
     deploymentRevision: 1, deploymentWritable: true,
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
@@ -401,10 +407,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET policy/history': { answer: () => server.history },
   'POST policy-sync/:id': { answer: ({ params }) => ({ policy: server.settings.policy.sources[params.id] }) },
   'POST setup/check': { answer: () => ({ restarting: true }) },
-  'GET models': { answer: () => ({ failures: [], profiles: [
-    { profileId: 'code-profile', name: 'Repository work', provider: 'codex', model: 'worker-model', modeId: 'full-access', thinkingOptionId: 'high', available: true },
-    { profileId: 'review-profile', name: 'Review', provider: 'pi', available: false },
-  ] }) },
+  'GET models': { answer: () => server.models },
   'GET prompts': { query: ['revision', 'offset'], answer: () => server.prompts },
   'PUT prompts': { body: true, answer: ({ body }) => {
     const { revision } = server.prompts

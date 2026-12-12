@@ -4,6 +4,8 @@ import { en, zh, type DshSuperagentKey } from '../src/client/locales.ts'
 import { reasonLabel, type T } from '../src/client/text.ts'
 import { REASONS, USER_ERRORS } from '../src/core/index.ts'
 import type { DropReason } from '../src/app/store.ts'
+import localeEn from '../locale/en.json' with { type: 'json' }
+import localeZh from '../locale/zh.json' with { type: 'json' }
 
 const placeholders = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map(match => match[1]).sort()
 
@@ -11,6 +13,15 @@ it('names the same placeholders in both languages', () => {
   const keys = Object.keys(zh) as DshSuperagentKey[]
   expect(keys.filter(key => placeholders(zh[key]).join() !== placeholders(en[key]).join())).toEqual([])
   expect(keys.filter(key => !zh[key] || !en[key])).toEqual([])
+})
+
+it('keeps the investigation Profile copy synchronized with both locale files', () => {
+  expect(Object.keys(localeZh).sort()).toEqual(Object.keys(localeEn).sort())
+  expect(Object.keys(localeZh.meta).sort()).toEqual(Object.keys(localeEn.meta).sort())
+  for (const key of ['investigationProfile', 'investigationProfileHint', 'investigationProfileDefault', 'change.investigationProfile'] as const) {
+    expect(zh[key]).toBe(localeZh[key])
+    expect(en[key]).toBe(localeEn[key])
+  }
 })
 
 it('words a reason by its code with its values, each of a batch, and words a person or an assessor wrote as written', () => {

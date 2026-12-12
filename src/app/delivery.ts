@@ -68,7 +68,8 @@ export class AgentDelivery {
   }
   async holds(agent: Agent, requestId: string): Promise<boolean> {
     const id = messageId(requestId)
-    return (await this.history(agent)).ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
+    const seen = await this.history(agent)
+    return this.ctx.runtime?.holdsWorkerDelivery(agent.id, id) ?? (seen.ids.has(id) || [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id))
   }
   /** Delivers once to the selected inbox, or injects into history without waking the agent, and flushes Session persistence before acknowledging the producer. */
   async send(agent: Agent, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string; mergeKey?: string }, signal: AbortSignal, authorize?: () => void,
@@ -80,7 +81,8 @@ export class AgentDelivery {
     authorize?.()
     const id = messageId(requestId)
     const pending = [...agent.inbox.nextTurn, ...agent.inbox.nextStep].some(message => deliveryId(message) === id)
-    if (!seen.ids.has(id) && !pending) {
+    const held = typeof mode === 'object' ? undefined : this.ctx.runtime?.holdsWorkerDelivery(agent.id, id)
+    if (!(held ?? (seen.ids.has(id) || pending))) {
       const source = typeof mode === 'object' ? { kind: 'dsh-superagent' as const, form: 'notice' as const, summary: mode.inject, ...(mode.mergeKey ? { mergeKey: mode.mergeKey } : {}) }
         : { kind: 'dsh-superagent' as const, form: 'relay' as const }
       const message = freezeMessage({ id, role: 'user' as const, content: [{ type: 'text' as const, text }, ...imageBlocks(images)], source })

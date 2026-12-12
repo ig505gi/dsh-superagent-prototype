@@ -42,6 +42,7 @@ const schema = z.object({
   allowedHosts: z.array(z.string()).min(1).max(32).optional(),
   paseo: z.object({
     endpoint: z.string().min(1).max(2048).default('127.0.0.1:6767'),
+    projectId: z.string().trim().min(1).max(128).optional(),
     piAgentDir: z.unknown().optional(),
     roleTitles: z.object({
       orchestrator: z.string().trim().min(1).max(64),

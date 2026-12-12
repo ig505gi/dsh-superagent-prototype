@@ -4,6 +4,8 @@
 import { USER_ERRORS } from '../core/errors.ts'
 import { SETUP_PROBLEMS } from '../setup.ts'
 import { HEALTH_TEXT } from '../sources/host.ts'
+import localeZh from '../../locale/zh.json' with { type: 'json' }
+import localeEn from '../../locale/en.json' with { type: 'json' }
 
 const TEXT = {
   // Shared
@@ -353,6 +355,9 @@ const TEXT = {
   executorIntro: ['执行器执行派工：每个工单一个执行器 Session 和执行目录。', 'The Executor runs Assignments: one Executor Session and directory per Ticket.'],
   executorProfile: ['执行器 Profile', 'Executor Profile'],
   executorProfileHint: ['保存后，新建的执行器会话会按这个 Profile 读取最新参数（最多缓存 30 分钟）。', 'New executor sessions read this Profile’s latest parameters after saving (cached for up to 30 minutes).'],
+  investigationProfile: [localeZh.investigationProfile, localeEn.investigationProfile],
+  investigationProfileHint: [localeZh.investigationProfileHint, localeEn.investigationProfileHint],
+  investigationProfileDefault: [localeZh.investigationProfileDefault, localeEn.investigationProfileDefault],
   assignmentReportShort: ['报告：{state}', 'Report: {state}'],
   assignmentSpan: ['{from} → {to}', '{from} → {to}'],
   inputUndelivered: ['未送达', 'Undelivered'],
@@ -443,6 +448,7 @@ const TEXT = {
   configHistory: ['配置历史', 'Configuration history'],
   'change.evalProfile': ['研判 Profile 从 {from} 改为 {to}', 'Assessor Profile changed from {from} to {to}'],
   'change.executorProfile': ['执行器 Profile 从 {from} 改为 {to}', 'Executor Profile changed from {from} to {to}'],
+  'change.investigationProfile': [localeZh['change.investigationProfile'], localeEn['change.investigationProfile']],
   'change.sourceEnabled': ['启用来源：{source}', 'Source enabled: {source}'],
   'change.sourceDisabled': ['停用来源：{source}', 'Source disabled: {source}'],
   'change.sourceAdmission': ['{source} · 准入修改', '{source} · admission changed'],

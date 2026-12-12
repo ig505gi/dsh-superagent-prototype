@@ -35,6 +35,15 @@ describe('role selection', () => {
     expect(settings.eval.model).toEqual({ profileId: 'p', name: 'Profile' })
     expect(settings.executor.model).toEqual({ profileId: 'w', name: 'Worker' })
   })
+  it('defaults investigationModel to null and keeps only the selected Profile identity without changing authorization', () => {
+    const previous = SettingsSchema.parse({ executor: { model: { profileId: 'w', name: 'Worker' } } })
+    expect(previous.executor.investigationModel).toBeNull()
+    const selected = SettingsSchema.parse({ ...previous, executor: { ...previous.executor,
+      investigationModel: { profileId: 'i', name: 'Investigator', provider: 'pi', model: 'old' } } })
+    expect(selected.executor.investigationModel).toEqual({ profileId: 'i', name: 'Investigator' })
+    expect(selected.executor.model).toEqual(previous.executor.model)
+    expect(policyVersion(selected)).toBe(policyVersion(previous))
+  })
 })
 
 describe('source scope', () => {
@@ -263,7 +272,7 @@ describe('settings migration', () => {
       sources: { feishu: feishuSource({ chats: [{ chatId: CHAT, listen: 'mentions' }, { chatId: OBSERVED, listen: 'all' }], directMessages: false }), github: { enabled: true, config: { pollSeconds: 120 } } },
       policy: { rules: [], sources: { feishu: { allowed: [{ id: MEMBER, name: 'A' }], admission: {} }, github: { allowed: [{ id: 'a' }], admission: {} } } },
       eval: { mode: 'auto', timeoutSeconds: 90, model: null },
-      executor: { model: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
+      executor: { model: null, investigationModel: null, maxWorkers: 5, directory: '', prepare: '', blockedCommands: [] },
     })
     expect(migrateSettings(migrated)).toEqual(migrated)
   })

@@ -4,7 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { Fields } from '../src/client/settings-kit.tsx'
 import { expect, it, onTestFinished } from 'vitest'
-import { zh } from '../src/client/locales.ts'
+import { en, zh } from '../src/client/locales.ts'
 import { usePanel, mount, remount, settle, all, find, tab, click, type, text, field } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
@@ -54,9 +54,62 @@ it('saves the Eval block on the Policy settings and the Executor with its execut
   await type(field<HTMLSelectElement>(zh.paseoProfile), 'code-profile')
   await click(zh.save)
   expect(server.settings.executor).toEqual({ maxWorkers: 5, directory: '/srv/work',
-    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: profile })
+    prepare: 'git worktree add "$DSH_SUPERAGENT_DIR"', blockedCommands: ['gh-personal', 'gh.other'], model: profile, investigationModel: null })
   expect(server.requests.filter(request => request.method === 'PUT').map(request => request.path)).toEqual(['settings/eval',
     'settings/executor'])
+})
+
+it('selects and saves an independent investigation Profile, then clears it even when the catalog has no available Profiles', async () => {
+  const worker = { profileId: 'code-profile', name: 'Repository work' }
+  server.settings.executor.model = worker
+  await mount()
+  await click(zh['tab.execution'])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  const select = () => document.querySelector<HTMLSelectElement>('#dt-investigation-profile')!
+  expect(text()).toContain(zh.investigationProfile)
+  expect(field<HTMLSelectElement>(zh.investigationProfile)).toBe(select())
+  expect(select().selectedOptions[0]!.textContent).toBe(zh.investigationProfileDefault)
+  expect(select().options[0]!.disabled).toBe(false)
+  expect(select().querySelector<HTMLOptionElement>('[value="review-profile"]')!.disabled).toBe(true)
+  await type(select(), 'investigation-profile')
+  await click(zh.save)
+  const investigation = { profileId: 'investigation-profile', name: 'Investigation' }
+  expect(server.settings.executor).toMatchObject({ model: worker, investigationModel: investigation })
+  expect(server.requests.filter(request => request.method === 'PUT').at(-1)?.body)
+    .toMatchObject({ value: { model: worker, investigationModel: investigation } })
+  server.models = { ...server.models, profiles: server.models.profiles.map(profile => ({ ...profile, available: false })) }
+  await remount(en)
+  expect(text()).toContain(en.investigationProfile)
+  expect(field<HTMLSelectElement>(en.investigationProfile)).toBe(select())
+  expect(select().value).toBe(investigation.profileId)
+  expect(select().disabled).toBe(false)
+  expect(document.querySelector<HTMLSelectElement>('#dt-worker-profile')!.disabled).toBe(true)
+  await type(select(), '')
+  await click(en.save)
+  expect(server.settings.executor).toMatchObject({ model: worker, investigationModel: null })
+  expect(select().selectedOptions[0]!.textContent).toBe(en.investigationProfileDefault)
+})
+
+it.each([false, true])('normalizes a same-revision executor draft created before investigationModel (already clean: %s)', async clean => {
+  const { investigationModel: _added, ...legacy } = server.settings.executor
+  const base = { ...legacy, maxWorkers: String(legacy.maxWorkers), blockedCommands: legacy.blockedCommands.join(' ') }
+  const key = 'dsh-superagent/draft/master/executor'
+  sessionStorage.setItem(key, JSON.stringify({ base, value: { ...base, maxWorkers: clean ? base.maxWorkers : '5' }, revision: server.revisions.executor }))
+  await mount()
+  await click(zh['tab.execution'])
+  await click(find(zh['tab.settings'], '.dt-status-head button'))
+  if (!clean) {
+    expect(field<HTMLInputElement>(zh.maxWorkers).value).toBe('5')
+    expect(all('.dt-savebar')).toHaveLength(1)
+    expect(JSON.parse(sessionStorage.getItem(key)!)).toMatchObject({ base: { investigationModel: null }, value: { investigationModel: null } })
+    const profile = field<HTMLSelectElement>(zh.investigationProfile)
+    await type(profile, 'investigation-profile')
+    await type(profile, '')
+    await type(field<HTMLInputElement>(zh.maxWorkers), base.maxWorkers)
+  }
+  expect(all('.dt-savebar')).toHaveLength(0)
+  expect(sessionStorage.getItem(key)).toBeNull()
+  expect(server.requests.filter(request => request.method === 'PUT')).toHaveLength(0)
 })
 
 it('loads configuration history on demand with localized changes, Source field labels and notified Tickets', async () => {

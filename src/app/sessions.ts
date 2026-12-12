@@ -119,14 +119,14 @@ export class Sessions {
     })
   }
   /** Resolves or creates session `id` in workspace `cwd`, decorates it, and gives it the application title. */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker'): Promise<Agent> {
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker', profileId?: string): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
-      // The adapter maps this preset name to the orchestrator or worker role and its configured Paseo Agent Profile.
+      // The adapter uses the explicit Profile if supplied, otherwise the Profile configured for this preset's role.
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET })
+        agentPreset: role === 'worker' ? WORKER_PRESET : ROUTER_PRESET, ...(profileId === undefined ? {} : { profileId }) })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error

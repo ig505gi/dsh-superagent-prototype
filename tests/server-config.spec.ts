@@ -12,9 +12,22 @@ describe('standalone configuration', () => {
       allowedHosts: ['127.0.0.1:3083', 'localhost:3083'], promptMaxChars: 100_000,
       admissionContextMaxPages: 10, admissionContextTimeoutMs: 15_000,
       paseo: { endpoint: '127.0.0.1:6767', main: {}, worker: {} } })
+    expect(config.paseo.projectId).toBeUndefined()
+    expect(loadConfig({ ...base, paseo: {} }).paseo.projectId).toBeUndefined()
     const view = configView(config)
     view.allowedHosts.push('changed')
     expect(config.allowedHosts).not.toContain('changed')
+  })
+
+  it('accepts an optional trimmed Paseo project ID without requiring UUID formatting', () => {
+    const config = loadConfig({ ...base, paseo: { projectId: '  prj_shared_123  ' } })
+    expect(config.paseo.projectId).toBe('prj_shared_123')
+    expect(configView(config).paseo.projectId).toBe('prj_shared_123')
+    expect(loadConfig({ ...base, paseo: { projectId: 'p'.repeat(128) } }).paseo.projectId).toHaveLength(128)
+  })
+
+  it.each(['', '  ', 'p'.repeat(129), 123, null, {}, []])('rejects invalid Paseo project IDs', projectId => {
+    expect(() => loadConfig({ ...base, paseo: { projectId } })).toThrowError(/^Invalid standalone configuration$/)
   })
 
   it('accepts an explicit private bind, origin, hosts and Paseo role settings', () => {

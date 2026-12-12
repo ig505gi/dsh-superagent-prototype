@@ -32,3 +32,13 @@ it('keeps a catalog failure readable and omits malformed or blank launch fields'
   expect(catalog.failures).toMatchObject([{ id: 'providers' }])
   expect(JSON.stringify(catalog)).not.toContain('transport details')
 })
+
+it('identifies the unavailable Profile and gives repair instructions for global and frozen selections', async () => {
+  const { adapter, daemon } = fixture = await managedFixture()
+  const missing = { profileId: 'deleted-investigation', name: 'Deleted investigator' }
+  await expect(resolveRoleModel(adapter.context, missing, true)).rejects.toThrow(/Frozen investigation Profile "Deleted investigator" \(deleted-investigation\).*same ID.*retry the ticket/)
+  daemon.providers = daemon.providers.filter(provider => provider.provider !== executorProfile.provider)
+  await expect(resolveRoleModel(adapter.context, executorProfile.profileId)).rejects.toThrow(/Paseo Profile "Executor" \(worker-example\).*Choose an available profile.*Settings/)
+  vi.spyOn(daemon.client, 'getDaemonConfig').mockRejectedValue(new Error('transport details'))
+  await expect(resolveRoleModel(adapter.context, executorProfile)).rejects.toThrow(/Paseo Profile "Executor" \(worker-example\).*Could not read Agent Profiles.*Settings/)
+})

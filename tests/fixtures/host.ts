@@ -9,7 +9,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { vi, type Mock } from 'vitest'
-import type { UserMessage } from '../../src/runtime/types.ts'
+import type { SessionController, UserMessage } from '../../src/runtime/types.ts'
 import { Runtime } from '../../src/app/runtime.ts'
 import { Store } from '../../src/app/store.ts'
 import { SettingsSchema } from '../../src/policy.ts'
@@ -192,7 +192,7 @@ export async function startRuntime(seed?: (store: Store) => void, forge: ForgeKi
   let http!: HttpHandler
   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
   const controller = {
-    create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
+    create: vi.fn(async ({ sessionId }: Parameters<SessionController['create']>[0]) => {
       if (agents.has(sessionId)) return
       const agentCtx = new Context()
       agentCtx.reflect.provide('attachments', attachments)
