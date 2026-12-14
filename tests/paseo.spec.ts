@@ -247,6 +247,18 @@ async function fixture() {
   return { root, paseo, codex, checkout, file, state, received, receive, ctx, deselect: () => { selected = false } }
 }
 
+const forkId = '01a1afa8-27f4-7840-b65d-a427d651c4ec'
+async function route(f: Awaited<ReturnType<typeof fixture>>, history: string[], message: string) {
+  const id = history.at(-1)!, parent = history.at(-2)!
+  const file = f.file.replace(sessionId, id)
+  const header = JSON.stringify({ type: 'session_meta', payload: { id, cwd: f.checkout, forked_from_id: parent,
+    history_mode: 'paginated', history_base: { thread_id: parent } } })
+  await writeFile(file, `${header}\n${record('user', message, message)}\n`)
+  await writeFile(join(f.codex, 'paseo-thread-routes.json'), JSON.stringify({ version: 1,
+    logicalToReal: { [sessionId]: { realThreadId: id, history } } }))
+  return file
+}
+
 describe('Paseo Codex intake', () => {
   it('registers the Source and watches a selected session until disposed', async () => {
     const f = await fixture(), disposers: (() => unknown)[] = []
@@ -257,11 +269,73 @@ describe('Paseo Codex intake', () => {
     try {
       await vi.waitFor(() => expect(f.ctx.report).toHaveBeenCalledWith('paseo', expect.objectContaining({ state: 'ready' })))
       expect(register).toHaveBeenCalledWith(paseoKind)
-      await appendFile(f.file, `${record('user', 'live', 'new request')}\n`)
+      await route(f, [sessionId, forkId], 'new request')
       await vi.waitFor(() => expect(f.received.map(trigger => trigger.text)).toEqual(['new request']), { timeout: 4000 })
     } finally {
       await disposers[1]!(); vi.unstubAllEnvs()
     }
+  })
+  it('starts at the routed tail for new and pre-router observers, then receives only new messages', async () => {
+    for (const legacy of [false, true]) {
+      const f = await fixture()
+      if (legacy) f.state.set(`paseo-cursor:${agentId}`, { sessionId, file: f.file })
+      const file = await route(f, [sessionId, forkId], 'already answered')
+      const resolved = await resolveSession(agentId, f.paseo, f.codex)
+      expect(resolved).toMatchObject({ sessionId: forkId, file })
+      await pollSession(f.ctx, agentId, resolved)
+      await appendFile(file, `${record('user', 'live', 'live')}\n`)
+      await pollSession(f.ctx, agentId, resolved)
+      expect(f.received.map(item => item.text)).toEqual(['live'])
+      expect(f.received[0]!.meta.context).toMatchObject([{ text: 'already answered' }])
+    }
+  })
+
+  it('drains pending messages across rapid forks and retries the first failed delivery without changing agent', async () => {
+    const f = await fixture()
+    await pollSession(f.ctx, agentId, await resolveSession(agentId, f.paseo, f.codex))
+    await appendFile(f.file, `${record('user', 'pending', 'pending')}\n`)
+    await route(f, [sessionId, forkId], 'first')
+    await route(f, [sessionId, forkId, '01a1afa8-27f4-7840-b65d-a427d651c4ed'], 'second')
+    const resolved = await resolveSession(agentId, f.paseo, f.codex)
+    f.receive.mockImplementationOnce(async trigger => { f.received.push(trigger); return 'stored' }).mockRejectedValueOnce(new Error('unavailable'))
+    await expect(pollSession(f.ctx, agentId, resolved)).rejects.toThrow('unavailable')
+    await pollSession(f.ctx, agentId, resolved)
+    await pollSession(f.ctx, agentId, resolved)
+    expect(f.received.map(item => item.text)).toEqual(['pending', 'first', 'second'])
+    expect(f.received[2]).toMatchObject({ channel: paseoChannel(agentId), meta: { agentId, frontdeskCwd: f.checkout,
+      context: [{ id: 'old' }, { id: 'old-answer' }, { id: 'pending' }, { id: 'first' }] } })
+  })
+
+  it('does not follow malformed or unrelated routes, and resumes from the original cursor after repair', async () => {
+    const f = await fixture()
+    await pollSession(f.ctx, agentId, await resolveSession(agentId, f.paseo, f.codex))
+    const poll = async () => pollSession(f.ctx, agentId, await resolveSession(agentId, f.paseo, f.codex))
+    await writeFile(join(f.codex, 'paseo-thread-routes.json'), JSON.stringify({ version: 1,
+      logicalToReal: { [sessionId]: { realThreadId: '../bad', history: [sessionId, '../bad'] } } }))
+    await expect(poll()).rejects.toThrow()
+    const file = await route(f, [sessionId, forkId], 'wrong')
+    await writeFile(file, JSON.stringify({ type: 'session_meta', payload: { id: forkId, forked_from_id: agentId } }) + '\n')
+    await expect(poll()).rejects.toThrow()
+    await writeFile(file, JSON.stringify({ type: 'session_meta', payload: { id: forkId, cwd: f.checkout } }) + '\n')
+    await expect(poll()).rejects.toThrow('Invalid Paseo thread route')
+    await route(f, [sessionId, forkId], 'recovered')
+    await poll()
+    expect(f.received.map(item => item.text)).toEqual(['recovered'])
+  })
+
+  it('keeps the old cursor until a partial line finishes and refuses to rewind when the mapping disappears', async () => {
+    const f = await fixture()
+    const poll = async () => pollSession(f.ctx, agentId, await resolveSession(agentId, f.paseo, f.codex))
+    await poll()
+    await appendFile(f.file, record('user', 'end', 'end'))
+    await route(f, [sessionId, forkId], 'start')
+    await poll()
+    expect(f.received).toHaveLength(0)
+    await appendFile(f.file, '\n')
+    await poll()
+    await writeFile(join(f.codex, 'paseo-thread-routes.json'), JSON.stringify({ version: 1, logicalToReal: {} }))
+    await expect(poll()).rejects.toThrow('Invalid Paseo thread route')
+    expect(f.received.map(item => item.text)).toEqual(['end', 'start'])
   })
   it('resolves only a selected Codex agent and rejects other providers', async () => {
     const f = await fixture()

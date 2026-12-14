@@ -19,8 +19,8 @@ const ConfigSchema = z.object({ sessions: z.array(z.object({ id: z.string().rege
   .refine(items => new Set(items.map(item => item.id.toLowerCase())).size === items.length, 'Duplicate session IDs').default([]) }).strict()
 export type PaseoConfig = z.infer<typeof ConfigSchema>
 type ChatMessage = ContextMessage
-interface ResolvedSession { sessionId: string; file: string; cwd?: string }
-interface Cursor { sessionId: string; file: string; dev: number; ino: number; offset: number; discard: boolean; context: ChatMessage[] }
+interface ResolvedSession { sessionId: string; file: string; cwd?: string; route?: { history: string[]; codexHome: string } }
+interface Cursor { logicalId?: string; sessionId: string; file: string; dev: number; ino: number; offset: number; discard: boolean; context: ChatMessage[] }
 const cursorKey = family<Cursor, [agentId: string]>('paseo-cursor:')
 
 /** Only human messages and final assistant replies become context; Paseo system envelopes and notices are not human input. */
@@ -44,8 +44,27 @@ export function conversationMessage(line: string): ChatMessage | undefined {
 const summary = (message: ChatMessage): ChatMessage => ({ ...message, text: message.text.slice(0, CONTEXT_CHARS) })
 const remember = (messages: ChatMessage[], message: ChatMessage): ChatMessage[] => [...messages, summary(message)].slice(-CONTEXT_COUNT)
 
-/** Resolve only the selected local agent's persisted metadata, then locate its Codex rollout by native session ID. */
-export async function resolveSession(agentId: string, paseoHome = join(homedir(), '.paseo'), codexHome = process.env.CODEX_HOME || join(homedir(), '.codex')):
+const defaultCodexHome = () => process.env.CODEX_HOME || join(homedir(), '.codex')
+async function readRoutes(home: string): Promise<string | null> {
+  try { return await readFile(join(home, 'paseo-thread-routes.json'), 'utf8') }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error }
+}
+
+/** The provider router keeps the Paseo ID stable and appends each new Codex thread in order. */
+function routeHistory(raw: string | null, logicalId: string): string[] | undefined {
+  if (raw === null) return
+  const routes = z.object({ version: z.literal(1), logicalToReal: z.record(z.string(), z.unknown()) }).parse(JSON.parse(raw))
+  const entry = routes.logicalToReal[logicalId]
+  if (entry === undefined) return
+  const { realThreadId, history } = z.object({ realThreadId: z.string().regex(UUID), history: z.array(z.string().regex(UUID)) }).parse(entry)
+  if (history[0] !== logicalId || history.at(-1) !== realThreadId || new Set(history).size !== history.length) {
+    throw new Error('Invalid Paseo thread route')
+  }
+  return history.length > 1 ? history : undefined
+}
+
+/** Resolve only the selected local agent's persisted metadata, then locate its active Codex rollout. */
+export async function resolveSession(agentId: string, paseoHome = join(homedir(), '.paseo'), codexHome = defaultCodexHome(), routes?: string | null):
 Promise<ResolvedSession> {
   if (!UUID.test(agentId)) throw new Error('Invalid Paseo agent ID')
   const root = join(paseoHome, 'agents')
@@ -57,20 +76,42 @@ Promise<ResolvedSession> {
   }
   if (matches.length !== 1) throw new Error(matches.length ? 'Paseo agent ID is ambiguous' : 'Paseo agent not found on this host')
   const agent = JSON.parse(await readFile(matches[0]!, 'utf8')) as { id?: string; provider?: string; cwd?: string; persistence?: { provider?: string; sessionId?: string } }
-  const sessionId = agent.persistence?.sessionId
-  if (agent.id !== agentId || agent.provider !== 'codex' || agent.persistence?.provider !== 'codex' || !sessionId || !UUID.test(sessionId)) {
+  const logicalId = agent.persistence?.sessionId
+  if (agent.id !== agentId || agent.provider !== 'codex' || agent.persistence?.provider !== 'codex' || !logicalId || !UUID.test(logicalId)) {
     throw new Error('Selected Paseo agent has no local Codex session')
   }
+  const history = routeHistory(routes === undefined ? await readRoutes(codexHome) : routes, logicalId)
+  const sessionId = history?.at(-1) ?? logicalId
+  const cwd = typeof agent.cwd === 'string' && isAbsolute(agent.cwd) ? agent.cwd : undefined
+  const file = await rolloutFile(codexHome, sessionId, history?.at(-2), history?.length === 2 ? cwd : undefined)
+  return { sessionId, file, cwd, ...history ? { route: { history, codexHome } } : {} }
+}
+
+async function rolloutFile(codexHome: string, sessionId: string, parent?: string, freshCwd?: string): Promise<string> {
   const files: string[] = []
+  let parentExists = false
   async function walk(dir: string, depth: number): Promise<void> {
     for (const entry of await readdir(dir, { withFileTypes: true })) {
       if (entry.isDirectory() && depth < 3 && /^\d+$/.test(entry.name)) await walk(join(dir, entry.name), depth + 1)
       else if (entry.isFile() && (entry.name.endsWith(`-${sessionId}.jsonl`) || entry.name.endsWith(`_${sessionId}.jsonl`))) files.push(join(dir, entry.name))
+      else if (parent && entry.isFile() && entry.name.endsWith(`${parent}.jsonl`)) parentExists = true
     }
   }
   await walk(join(codexHome, 'sessions'), 0)
   if (files.length !== 1) throw new Error(files.length ? 'Codex session has multiple rollout files' : 'Codex rollout not found on this host')
-  return { sessionId, file: files[0]!, ...typeof agent.cwd === 'string' && isAbsolute(agent.cwd) ? { cwd: agent.cwd } : {} }
+  const file = files[0]!
+  if (parent) {
+    // Paginated forks reference the parent instead of copying its messages. An empty parent can start a fresh thread.
+    const data = await chunk(file, 0, (await stat(file)).size)
+    const newline = data.indexOf(10)
+    if (newline < 0) throw new Error('Invalid Paseo thread route')
+    const header = JSON.parse(data.toString('utf8', 0, newline))
+    const meta = header?.payload
+    const fork = meta?.forked_from_id === parent && meta.history_mode === 'paginated' && meta.history_base?.thread_id === parent
+    const fresh = !parentExists && meta?.forked_from_id == null && !meta?.history_base && freshCwd && meta?.cwd === freshCwd
+    if (header?.type !== 'session_meta' || meta?.id !== sessionId || !(fork || fresh)) throw new Error('Invalid Paseo thread route')
+  }
+  return file
 }
 
 /** Read at most one bounded chunk without advancing past a partial JSONL record. */
@@ -150,11 +191,33 @@ export function notifyPaseoQuestions(ctx: SourceContext): void {
 /** Consume only complete lines, committing each offset after receive; a replay is harmless because Trigger IDs are stable. */
 export async function pollSession(ctx: SourceContext, agentId: string, resolved: ResolvedSession): Promise<void> {
   const stored = ctx.state.get(cursorKey(agentId))
-  if (!stored || stored.sessionId !== resolved.sessionId || stored.file !== resolved.file) {
-    ctx.state.set(cursorKey(agentId), await initialCursor(resolved.sessionId, resolved.file))
+  const { route, sessionId, file, cwd } = resolved
+  const logicalId = route?.history[0] ?? sessionId
+  // First selection, explicit rebinding and legacy cursors already on a different file start at the tail.
+  const continuing = stored?.logicalId ? stored.logicalId === logicalId : stored?.sessionId === sessionId
+  if (!stored || !continuing || (stored.sessionId === sessionId && stored.file !== file)) {
+    ctx.state.set(cursorKey(agentId), { ...await initialCursor(sessionId, file), logicalId })
     return
   }
-  let cursor: Cursor = stored
+  let cursor = { ...stored, logicalId }
+  if (!stored.logicalId) ctx.state.set(cursorKey(agentId), cursor)
+  if (cursor.sessionId !== sessionId) {
+    const index = route?.history.indexOf(cursor.sessionId) ?? -1
+    if (!route || index < 0) throw new Error('Invalid Paseo thread route')
+    for (const next of route.history.slice(index + 1)) {
+      const drained = await consume(ctx, agentId, cursor, cwd)
+      if (!drained) return
+      const path = next === sessionId ? file : await rolloutFile(route.codexHome, next, cursor.sessionId)
+      const info = await stat(path)
+      cursor = { logicalId, sessionId: next, file: path, dev: info.dev, ino: info.ino, offset: 0, discard: false, context: drained.context }
+      ctx.state.set(cursorKey(agentId), cursor)
+    }
+  }
+  await consume(ctx, agentId, cursor, cwd)
+}
+
+/** Return a drained cursor only when no partial line or unread chunk remains before a fork. */
+async function consume(ctx: SourceContext, agentId: string, cursor: Cursor, cwd?: string): Promise<Cursor | undefined> {
   const info = await stat(cursor.file)
   if (info.dev !== cursor.dev || info.ino !== cursor.ino || info.size < cursor.offset) throw new Error('Codex rollout changed or was truncated; reselect the session')
   const data = await chunk(cursor.file, cursor.offset, info.size)
@@ -175,7 +238,7 @@ export async function pollSession(ctx: SourceContext, agentId: string, resolved:
       const message = conversationMessage(line)
       if (message) {
         if (!message.bot) {
-          await receivePaseo(ctx, agentId, message, cursor.context, resolved.cwd)
+          await receivePaseo(ctx, agentId, message, cursor.context, cwd)
         }
         next.context = remember(cursor.context, message)
       }
@@ -183,6 +246,7 @@ export async function pollSession(ctx: SourceContext, agentId: string, resolved:
     ctx.state.set(cursorKey(agentId), next)
     cursor = next
   }
+  return cursor.offset === info.size ? cursor : undefined
 }
 
 export const paseoKind: SourceKind<PaseoConfig> = {
@@ -212,7 +276,7 @@ export const paseoKind: SourceKind<PaseoConfig> = {
 
 async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
   await ctx.ready
-  const active = new Set<string>(), resolved = new Map<string, { value: ResolvedSession; at: number }>()
+  const active = new Set<string>(), resolved = new Map<string, { value: ResolvedSession; at: number; routes: string | null }>()
   while (!signal.aborted) {
     const config = ctx.config<PaseoConfig>(SOURCE), sessions = config?.sessions ?? []
     for (const stored of ctx.state.keys(cursorKey)) {
@@ -233,12 +297,13 @@ async function watch(ctx: SourceContext, signal: AbortSignal): Promise<void> {
         active.add(session.id)
         try {
           // Re-read selected metadata so an agent resumed with another native session cannot silently read the old one.
-          const cached = resolved.get(session.id)
-          const found = cached && Date.now() - cached.at < 30_000 ? cached.value : await resolveSession(session.id)
-          if (!cached || found !== cached.value) resolved.set(session.id, { value: found, at: Date.now() })
+          const cached = resolved.get(session.id), home = defaultCodexHome(), routes = await readRoutes(home)
+          const found = cached && cached.routes === routes && Date.now() - cached.at < 30_000 ? cached.value
+            : await resolveSession(session.id, undefined, home, routes)
+          if (!cached || found !== cached.value) resolved.set(session.id, { value: found, at: Date.now(), routes })
           await pollSession(ctx, session.id, found)
         } catch (error) {
-          const known = ['Paseo agent ID is ambiguous', 'Paseo agent not found on this host', 'Selected Paseo agent has no local Codex session',
+          const known = ['Paseo agent ID is ambiguous', 'Paseo agent not found on this host', 'Selected Paseo agent has no local Codex session', 'Invalid Paseo thread route',
             'Codex session has multiple rollout files', 'Codex rollout not found on this host',
             'Codex rollout changed or was truncated; reselect the session']
           const message = error instanceof Error && known.includes(error.message) ? error.message : 'Session unavailable or unreadable'
