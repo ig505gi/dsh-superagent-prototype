@@ -2,6 +2,9 @@
 import type { Context } from '../runtime/context.ts'
 import type { ProfileRef, RoleModel } from '../policy.ts'
 
+/** Lets startup isolate an unavailable worker selection from unrelated tickets. */
+export class ProfileUnavailable extends Error {}
+
 export async function resolveRoleModel(ctx: Context, requested: ProfileRef | string, frozen = false): Promise<RoleModel> {
   const profileId = typeof requested === 'string' ? requested : requested.profileId
   const catalog = await ctx.sessionController.modelCatalog()
@@ -12,7 +15,7 @@ export async function resolveRoleModel(ctx: Context, requested: ProfileRef | str
     const failure = catalog.failures[0]?.message
     const instruction = frozen ? 'Restore the Profile with the same ID in Paseo and make its provider available, then retry the ticket.'
       : 'Choose an available profile from the Paseo daemon in Settings, or restore this Profile and retry.'
-    throw new Error(`${frozen ? 'Frozen investigation Profile' : 'Paseo Profile'} ${target} is missing or unavailable.${failure ? ` ${failure}` : ''} ${instruction}`)
+    throw new ProfileUnavailable(`${frozen ? 'Frozen investigation Profile' : 'Paseo Profile'} ${target} is missing or unavailable.${failure ? ` ${failure}` : ''} ${instruction}`)
   }
   const { available: _available, ...selection } = profile
   return selection

@@ -13,7 +13,7 @@ import { autoMergeThreshold, teamDefaults } from './context.ts'
 import { PromptConfigSchema, type PromptConfig, type PromptVersion } from './prompts.ts'
 import type { EffectKind, EffectPayloads } from './effects.ts'
 import { promptsNotice, settingsNotice, subscriptionNotice } from './notices.ts'
-import type { SettingsVersion, Store } from './store.ts'
+import type { StoredSettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
@@ -165,7 +165,7 @@ function outboxReceipts(store: Store): void {
 function settingsAsVersions(store: Store): void {
   const current = store.get<unknown>('settings')
   if (current === undefined) return
-  const versions = new Versions<SettingsVersion>(store, KV.settings.revision, KV.settings.version)
+  const versions = new Versions<StoredSettingsVersion>(store, KV.settings.revision, KV.settings.version)
   const newest = Math.max(versions.revision(), ...versions.list().map(version => version.revision))
   if (newest) store.set(KV.settings.revision, newest)
   if (JSON.stringify(versions.current()?.settings) !== JSON.stringify(current)) {
@@ -213,7 +213,7 @@ function withoutLegacyRoleModels(value: unknown): unknown {
 /** Older model routes have no Paseo profile ID. Clear those selections while keeping the rest of each settings revision. */
 export function migrateTo12(store: Store): void {
   for (const key of store.keys('settings-version:')) {
-    const version = store.get<SettingsVersion>(key)!
+    const version = store.get<StoredSettingsVersion>(key)!
     store.set(key, { ...version, settings: withoutLegacyRoleModels(version.settings) })
   }
 }

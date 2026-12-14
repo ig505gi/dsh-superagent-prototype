@@ -3,7 +3,7 @@
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
  */
 import type { PromptVersion } from './app/prompts.ts'
-import type { SettingsVersion } from './app/store.ts'
+import type { StoredSettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
 import type { ChannelRef, StoredImageRef } from './core/index.ts'
@@ -65,7 +65,7 @@ export const KV = {
   /** Settings: current revision, per-block revision, and saved settings snapshots (including the current one). */
   settings: { revision: record<number>('settings-revision'),
     block: family<number, [block: SettingsSave]>('settings-block-revision:'),
-    version: family<SettingsVersion, [revision: number]>('settings-version:') },
+    version: family<StoredSettingsVersion, [revision: number]>('settings-version:') },
   /** Prompts: current revision and saved prompt versions. */
   prompts: { revision: record<number>('prompt-revision'), version: family<PromptVersion, [revision: number]>('prompt-version:'),
     /** The built-in text of a prompt part an override was edited from, by its `base`, which shows what an upgrade changed. */

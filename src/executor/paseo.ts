@@ -6,7 +6,7 @@ import { mkdir, readdir, realpath, stat } from 'node:fs/promises'
 import { retireOwned } from '../infra/retention.ts'
 import { dirname, join } from 'node:path'
 import { isFrontdeskSource, key, latestAssignment, latestReport, liveTicket, runningAssignment, storedImages, threadKey, waitsForPerson } from '../core/index.ts'
-import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, Ticket, TicketInput, Trigger }
+import type { AssessmentOutcome, Assignment, EngineForExecutor, Execution, Executor, Mandate, PolicyEffect, StoredImageRef, Ticket, TicketInput, Trigger }
   from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
 import { runAsWorker, verifyDirectory } from '../infra/environment.ts'
@@ -74,7 +74,7 @@ export interface ExecutorHost {
   readonly machine: Pick<Machine, 'stateDir'>
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'workerDelivery'>
   closing(): boolean
   /** Whether processing is paused, which holds launches and input deliveries. */
   paused(): boolean
@@ -343,7 +343,6 @@ export class PaseoExecutor implements Executor {
         const inputId = ticket?.undelivered[0]
         if (!ticket || !assignment || inputId === undefined) return
         // Waking an idle worker reserves a slot (including the extra slot reserved for human follow-ups).
-        const sessionId = workerSessionId(ticketId)
         if (!woken && !this.running(ticket)) {
           // A person's message wakes its worker ahead of new launches, in the slot kept for it.
           const person = ticket.undelivered.some(id => fromPerson(ticket.inputs.find(item => item.id === id)))
@@ -352,10 +351,6 @@ export class PaseoExecutor implements Executor {
         }
         const input = ticket.inputs.find(item => item.id === inputId)
         try {
-          // Recreate the worker session if it was externally deleted.
-          if (!this.host.context.agents.get(sessionId as SessionId)) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker', ticket.execution?.profile?.profileId)
-          }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {
           if (this.host.closing() || error instanceof Later) throw error
@@ -369,21 +364,13 @@ export class PaseoExecutor implements Executor {
     } finally { if (woken) this.slots.free(ticketId) }
   }
   private async deliverInput(ticket: Ticket, assignment: Assignment, input: TicketInput): Promise<void> {
-    // Re-check right before session delivery because the ticket may have ended while awaiting `sourceLink`.
-    const live = () => {
-      const current = this.host.store.tickets.get(ticket.id)
-      if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) throw new Error('The ticket ended or another Assignment took it over')
-      // A stop of the worker's background work that started meanwhile ends with a cancel, which would drop the Input.
-      if (this.stopping.has(ticket.id)) throw new Later('The worker\'s background work is stopping')
-    }
-    live()
     const trigger = input.kind === 'trigger' ? await this.triggerCard(ticket, input.triggerId, input.note) : undefined
     const message = inputMessage(input, trigger)
     if (message === undefined) return
     const source = input.kind === 'trigger' ? this.host.store.triggers.get(input.triggerId) : undefined
     const text = message.length > ASSIGNMENT_CHARS ? JSON.stringify({ ...capped(message, ASSIGNMENT_CHARS, inputResource(ticket.id, input.id)),
       ...(source ? triggerMedia(source) : {}) }) : message
-    await this.host.sessions.prompt(workerSessionId(ticket.id), input.id, text, 'steer', live, undefined, storedImages(source?.meta.images))
+    await this.continueWorker(ticket, assignment, { id: input.id, text, images: storedImages(source?.meta.images), mode: 'steer' })
   }
   /** Formats a trigger on `ticket` for the worker, including a preview of the replied-to message when the worker has not yet seen it. */
   private async triggerCard(ticket: Ticket, triggerId: string, note?: string): Promise<object | undefined> {
@@ -465,30 +452,31 @@ export class PaseoExecutor implements Executor {
     })
   }
   private relay({ id, text }: { id: string; text: string }): void { this.host.sessions.relay(id, text) }
-  private async launch(ticket: Ticket, assignment: Assignment, retry?: { requestId: string; note: string }): Promise<void> {
+  private async ensureWorker(ticket: Ticket, current: () => boolean): Promise<Agent | undefined> {
+    const workspace = ticket.execution?.directory ?? ''
+    const investigation = isReadOnlyInvestigation(ticket.mandate)
+    if (ticket.mandate.basis.rules?.includes(READ_ONLY_INVESTIGATION_RULE) && !investigation) throw new PrepareFailed('Invalid read-only investigation mandate')
+    // Existing worktrees are already prepared. Investigation directories must pass isolation checks on each launch.
+    if (investigation || !await stat(workspace).then(() => true, () => false)) {
+      if (!current()) return
+      await this.prepareDirectory(ticket)
+    }
+    if (!current()) return
+    return this.host.sessions.ensure(workerSessionId(ticket.id), workspace, ticket.title, 'worker', ticket.execution?.profile?.profileId)
+  }
+  private async launch(ticket: Ticket, assignment: Assignment): Promise<void> {
     const current = () => {
       if (this.host.closing()) throw new Error('dsh-superagent is stopping')
       if (this.host.paused()) throw new Later('Processing is paused')
       const stored = this.host.store.tickets.get(ticket.id)
       return !!stored && liveTicket(stored) && latestAssignment(stored)?.id === assignment.id
     }
-    const source = sourceTrigger(this.host, ticket)
-    const workspace = ticket.execution?.directory ?? ''
-    const investigation = isReadOnlyInvestigation(ticket.mandate)
-    if (ticket.mandate.basis.rules?.includes(READ_ONLY_INVESTIGATION_RULE) && !investigation) throw new PrepareFailed('Invalid read-only investigation mandate')
     if (!current()) return
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)
     if (!current()) return
-    // Prepare the workspace directory once; an existing directory counts as already prepared, including worktrees created before `prepare` commands existed.
-    if (investigation || !await stat(workspace).then(() => true, () => false)) {
-      await this.prepareDirectory(ticket)
-      if (!current()) return
-    }
-    if (!current()) return
-    const sessionId = workerSessionId(ticket.id)
-    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', ticket.execution?.profile?.profileId)
-    if (!current()) return
+    const agent = await this.ensureWorker(ticket, current)
+    if (!agent || !current()) return
     // A message put back for this Assignment may still wait in the Session, kept by a restart's cancel or persisted across a
     // crash, where this launch's message would take it into a step beside the copy delivered next: that copy is the only one.
     for (const id of this.host.store.tickets.get(ticket.id)?.undelivered ?? []) agent.inbox.remove(this.host.sessions.promptedId(id))
@@ -496,25 +484,55 @@ export class PaseoExecutor implements Executor {
     // Session lost the first, such as when someone deleted it.
     const first = `assignment:${ticket.id}`
     const later = ticket.assignments.length > 1
-    const told = !retry && later && await this.host.sessions.holds(sessionId, first)
+    const delivery = await this.host.sessions.workerDelivery(agent.id, () => {
+      if (!current()) throw new Error('Launch authorization changed before worker delivery')
+    })
+    const told = later && await delivery.holds(first)
     if (!current()) return
-    const note = retry?.note ?? (ticket.assignments.at(-2)?.endedReason === 'retried' ? RETRIED : undefined)
-    const retried = note ? { note } : {}
-    const assignmentText = ticket.execution?.assignment ?? ''
-    const { text: brief, chars, read } = capped(assignmentText, ASSIGNMENT_CHARS, `ticket/${ticket.id}/assignment`)
-    const card = told || !source ? undefined : await this.triggerCard(ticket, source.id)
+    const note = ticket.assignments.at(-2)?.endedReason === 'retried' ? RETRIED : undefined
+    const { text, images } = told
+      ? { text: JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...(note ? { note } : {}) }), images: [] }
+      : await this.assignmentBrief(ticket, note)
     if (!current()) return
-    const peers = told ? [] : batchOf(this.host, ticket), batch = peers.map(batchLine)
-    const text = told ? JSON.stringify({ ticket_id: ticket.id, assignment: ticket.assignments.length, ...retried })
-      : JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
-        ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
-        ...(batch.length ? { batch } : {}), ...retried })
-    const requestId = retry?.requestId ?? (later ? `assignment:${ticket.id}:${assignment.id}` : first)
-    await this.host.sessions.prompt(sessionId, requestId, text, 'queue',
-      () => { if (!current()) throw new Error('Launch authorization changed before worker delivery') },
-      () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) },
-      told ? [] : imagesOf([...source ? [source] : [], ...peers.slice().reverse()]))
-    this.host.engine.assignmentStarted(ticket.id, assignment.id)
+    const requestId = later ? `assignment:${ticket.id}:${assignment.id}` : first
+    await delivery.send(requestId, text, 'queue', images, () => { this.host.engine.assignmentStarted(ticket.id, assignment.id) })
+  }
+  private async assignmentBrief(ticket: Ticket, note?: string) {
+    const source = sourceTrigger(this.host, ticket), peers = batchOf(this.host, ticket)
+    const { text: brief, chars, read } = capped(ticket.execution?.assignment ?? '', ASSIGNMENT_CHARS, `ticket/${ticket.id}/assignment`)
+    const card = source && await this.triggerCard(ticket, source.id)
+    const text = JSON.stringify({ ticket_id: ticket.id, title: ticket.title, ...(brief ? { assignment: brief } : {}),
+      ...(read ? { assignment_chars: chars, assignment_read: read } : {}), ...(card ? { trigger: card } : {}),
+      ...(peers.length ? { batch: peers.map(batchLine) } : {}), ...(note ? { note } : {}) })
+    return { text, images: imagesOf([...source ? [source] : [], ...peers.toReversed()]) }
+  }
+  /** Follow-ups and transient retries share the same recovery check, even when a local session handle survived. */
+  private async continueWorker(ticket: Ticket, assignment: Assignment,
+    input: { id: string; text: string; mode: 'queue' | 'steer'; images?: readonly StoredImageRef[] }): Promise<void> {
+    const sessionId = workerSessionId(ticket.id), { sessions, context } = this.host
+    const authorize = () => {
+      if (this.host.closing()) throw new Error('dsh-superagent is stopping')
+      if (this.host.paused() || this.stopping.has(ticket.id)) throw new Later('Worker delivery is paused or stopping')
+      const current = this.host.store.tickets.get(ticket.id)
+      if (!current || !liveTicket(current) || runningAssignment(current)?.id !== assignment.id) throw new Error('The ticket ended or another Assignment took it over')
+      return true
+    }
+    authorize()
+    const missing = context.runtime ? !context.runtime.state.get('binding', sessionId) : !context.agents.has(sessionId)
+    if (missing) {
+      await this.ensureWorker(ticket, authorize)
+      authorize()
+    }
+    const delivery = await sessions.workerDelivery(sessionId, authorize)
+    const first = `assignment:${ticket.id}`
+    const told = await delivery.holds(first) || ticket.assignments.length > 1 && await delivery.holds(`${first}:${assignment.id}`)
+    if (!told) {
+      const note = input.mode === 'queue' ? input.text : 'This is the original assignment for context. Wait for the follow-up message before acting.'
+      const brief = await this.assignmentBrief(ticket, `${note} Inspect the existing work and its results before continuing. Do not repeat completed work.`)
+      await delivery.send(first, brief.text, 'queue', brief.images)
+      if (input.mode === 'queue') return
+    }
+    await delivery.send(input.id, input.text, input.mode, input.images)
   }
   /** Returns the stored ticket for `agent` when it is a worker session, or undefined otherwise. */
   private ticketOf(agent: Agent): Ticket | undefined {
@@ -611,7 +629,6 @@ export class PaseoExecutor implements Executor {
     const tries = this.transient.get(assignmentId)!
     const text = `Your last turn failed for a passing reason (${String(error).slice(0, 200)}). Continue the assignment where it stopped.`
     this.resuming.add(assignmentId)
-    let rebuilding = false
     const go = () => {
       if (this.host.closing()) return
       const ticket = this.host.store.tickets.get(ticketId)
@@ -619,18 +636,12 @@ export class PaseoExecutor implements Executor {
       if (!ticket || !liveTicket(ticket) || assignment?.id !== assignmentId) { this.resuming.delete(assignmentId); return }
       // Wait while processing is paused or no wake slot is free.
       if (this.host.paused()) { this.after(SLOT_WAIT_MS, go); return }
-      const sessionId = workerSessionId(ticketId)
       const waking = !this.running(ticket)
       try { if (waking) this.slots.reserve(ticketId, 'wake') } catch (failure) {
         if (!(failure instanceof Later)) throw failure
         this.after(SLOT_WAIT_MS, go); return
       }
-      const runtime = this.host.context.runtime
-      rebuilding ||= runtime ? !runtime.state.get('binding', sessionId) : !this.host.context.agents.has(sessionId)
-      const requestId = `retry:${assignmentId}:${tries}`
-      // A new conversation needs the original assignment and recovery instructions along with its frozen Profile.
-      const sent = rebuilding ? this.launch(ticket, assignment, { requestId, note: `${text} Inspect the existing work and its results before continuing. Do not repeat completed work.` })
-        : this.host.sessions.prompt(sessionId, requestId, text, 'queue')
+      const sent = this.continueWorker(ticket, assignment, { id: `retry:${assignmentId}:${tries}`, text, mode: 'queue' })
       void this.background(sent.finally(() => { if (waking) this.slots.free(ticketId); this.resuming.delete(assignmentId) })
         .catch(failure => {
           if (this.host.closing()) return

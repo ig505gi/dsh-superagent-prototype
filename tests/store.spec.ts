@@ -235,6 +235,38 @@ it('keeps the settings as versions: the current settings are the snapshot of the
   store.close()
 })
 
+it.each([null, { profileId: 'review', name: 'Reviewer' }])('keeps every saved executor block readable by the previous schema 12 build (%j)', investigationModel => {
+  const path = join(directory, 'orchestrator.sqlite'), store = new Store(path)
+  const original = store.saveSettings({ executor: { investigationModel, maxWorkers: 4 } })
+  store.saveSettings({ ...original, paused: true })
+  for (const revision of [1, 2]) {
+    const saved = store.get(KV.settings.version(revision))!
+    expect(saved.settings.executor).not.toHaveProperty('investigationModel')
+    expect(saved.settings.executor.maxWorkers).toBe(4)
+  }
+  store.close()
+  const reopened = new Store(path)
+  try {
+    expect(reopened.settings()).toEqual({ ...original, paused: true })
+    reopened.saveSettings({ ...original, executor: { ...original.executor, investigationModel: null } })
+    expect(reopened.settingsHistory().map(row => row.settings.executor.investigationModel)).toEqual([null, investigationModel, investigationModel])
+  } finally { reopened.close() }
+})
+
+it('moves an inline investigation Profile out of the strict block on open without creating a revision', () => {
+  const path = join(directory, 'orchestrator.sqlite'), store = new Store(path)
+  const saved = store.saveSettings({ executor: { investigationModel: { profileId: 'review', name: 'Reviewer' } } })
+  const record = KV.settings.version(1)
+  store.set(record, { ...store.settingsHistory()[0]!, settings: saved })
+  store.close()
+  const reopened = new Store(path)
+  try {
+    expect(reopened.get(record)?.settings.executor).not.toHaveProperty('investigationModel')
+    expect(reopened.get(KV.settings.revision)).toBe(1)
+    expect(reopened.settings()).toEqual(saved)
+  } finally { reopened.close() }
+})
+
 it('reads a pre-investigationModel SQLite settings revision with a null default and no migration', () => {
   const path = join(directory, 'orchestrator.sqlite'), store = new Store(path)
   store.saveSettings({ executor: { model: { profileId: 'worker', name: 'Worker' } } })

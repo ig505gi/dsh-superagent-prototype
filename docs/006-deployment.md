@@ -40,6 +40,14 @@ The optional JSON fields paseo.main.profileId and paseo.worker.profileId seed un
 
 When the assessor Profile selection changes, Superagent waits for the current main turn and its owned shell jobs to finish. It resolves the newly selected Profile, creates a conversation with it, then cancels and archives the previous one. If creation fails, the overview reports the failure and the previous conversation remains available. When the instance starts without a usable main conversation, processing waits and the panel stays available. Save an available Profile under **Settings → Eval** to try again. New workers pick up a new worker Profile or the latest parameters of the same Profile after the launch cache expires. Existing workers keep their original session and launch configuration.
 
+### Project placement and investigation Profiles
+
+Set `paseo.projectId` to an active Paseo project to place managed workspaces in it. Children share their parent’s workspace. If the project is unavailable, the panel reports the placement problem. Leaving the field unset keeps directory-based placement.
+
+In **Settings → Execution**, optionally select a dedicated Profile for read-only investigations. New investigation tickets remember that selection. If the Profile is later deleted, restore the same ID before retrying a ticket that needs a new conversation.
+
+The investigation selection is stored as metadata on each schema 12 settings revision. This keeps the executor block readable by the preceding release. Before a rollback, keep a backup of the state directory and remove `paseo.projectId` from the older release’s configuration. The older release uses its default executor and drops the optional selection when it saves a new revision. After upgrading again, check the selection before accepting new investigations.
+
 ## Install the system systemd template
 
 The template starts the built entry from /opt/superagent and uses /etc/superagent/INSTANCE/config.json and /etc/superagent/INSTANCE/runtime.env. Replace User and Group in the installed unit or a systemd drop-in if the daemon runs under a different account.

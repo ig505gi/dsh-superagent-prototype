@@ -24,6 +24,20 @@ export interface SettingsVersion {
   revision: number; savedAt: string; source: SettingsOrigin | 'internal'; block?: SettingsSave
   policyVersion: string; policyChanged: boolean; notified: string[]; settings: Settings
 }
+/** Older schema 12 readers validate the executor block strictly, but ignore extra revision metadata. */
+type Investigation = Pick<Settings['executor'], 'investigationModel'>
+export type StoredSettingsVersion = Omit<SettingsVersion, 'settings'> & Partial<Investigation> & {
+  settings: Omit<Settings, 'executor'> & { executor: Omit<Settings['executor'], keyof Investigation> & Partial<Investigation> }
+}
+function storeVersion({ settings, ...version }: SettingsVersion): StoredSettingsVersion {
+  const { investigationModel, ...executor } = settings.executor
+  return { ...version, settings: { ...settings, executor }, ...(investigationModel ? { investigationModel } : {}) }
+}
+function readVersion({ investigationModel, settings, ...version }: StoredSettingsVersion): SettingsVersion {
+  // Also accept the short-lived build that stored the selection inside executor.
+  const executor = { ...settings.executor, investigationModel: investigationModel ?? settings.executor?.investigationModel ?? null }
+  return { ...version, settings: { ...settings, executor } }
+}
 /**
  * Generated columns and partial indexes defining active working sets so passes scan only active rows.
  * Older databases missing a column get it added on open and populated by SQLite from stored JSON rows.
@@ -94,6 +108,8 @@ export class Store implements Repositories {
           this.addColumns()
           if (version === 10) migrateTo11(this)
           if (migrating) migrateTo12(this)
+          const current = this.settingsVersions.current()
+          if (current?.settings?.executor?.investigationModel !== undefined) this.settingsVersions.keep(storeVersion(readVersion(current)))
           if (version !== SCHEMA_VERSION) this.set(KV.store.schema, SCHEMA_VERSION)
         })
       } catch (error) {
@@ -190,22 +206,25 @@ export class Store implements Repositories {
   }
 
   /** Versioned settings snapshots; the current settings are the snapshot of the latest revision. */
-  private readonly settingsVersions = new Versions<SettingsVersion>(this, KV.settings.revision, KV.settings.version)
+  private readonly settingsVersions = new Versions<StoredSettingsVersion>(this, KV.settings.revision, KV.settings.version)
   /** Current validated settings. */
-  settings(): Settings { return SettingsSchema.parse(this.settingsVersions.current()?.settings ?? {}) }
+  settings(): Settings {
+    const current = this.settingsVersions.current()
+    return SettingsSchema.parse(current ? readVersion(current).settings : {})
+  }
   /** Revision of one settings block; each configuration page saves against its own block for optimistic concurrency. */
   blockRevision(block: SettingsSave): number { return this.get(KV.settings.block(block)) ?? 0 }
   /** Saves settings as the next revision (making it current) and increments `record.block`'s revision counter when present. */
   saveSettings(value: unknown, record: Omit<SettingsVersion, 'revision' | 'savedAt' | 'settings'> = { source: 'internal', policyVersion: '', policyChanged: false, notified: [] }): Settings {
     const settings = SettingsSchema.parse(value)
     return this.atomic(() => {
-      this.settingsVersions.save(revision => ({ ...record, revision, savedAt: new Date().toISOString(), settings }))
+      this.settingsVersions.save(revision => storeVersion({ ...record, revision, savedAt: new Date().toISOString(), settings }))
       if (record.block) this.set(KV.settings.block(record.block), this.blockRevision(record.block) + 1)
       return settings
     })
   }
   /** Saved settings revisions, newest first; revisions predating settings history are absent. */
-  settingsHistory(limit = 20): SettingsVersion[] { return this.settingsVersions.list(limit) }
+  settingsHistory(limit = 20): SettingsVersion[] { return this.settingsVersions.list(limit).map(readVersion) }
 
   readonly triggers = {
     get: (id: string): Trigger | undefined => { const row = this.db.prepare('SELECT value FROM trigger WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as Trigger : undefined },

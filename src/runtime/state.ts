@@ -9,6 +9,8 @@ export interface Binding {
   role: 'orchestrator' | 'worker'; ticketId?: string; parent?: string; assignmentId?: string; generation: number
   capabilityHash: string; file: string; provider: string; profile?: RoleModel; model: ModelSelection; createdRemote: boolean; status: string
   workspaceCreationAttempt?: number
+  /** Kept only until the daemon confirms this creation receipt. */
+  creationPrompt?: string
   creationTitle?: string; contextRevision?: string; contextPromptRevision?: number; previousAgentId?: string
   closed?: boolean; handedBack?: boolean
   resumeEpoch?: number; remoteUpdatedAt?: string

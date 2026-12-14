@@ -101,7 +101,9 @@ it.each([false, true])('launches the investigation and implementation workers in
   const f = await open(daemon), invalidate = vi.spyOn(f.adapter, 'invalidateProfile')
   await saveExecutor(f, { investigationModel: configured ? investigationProfile : null })
   if (configured) expect(invalidate).toHaveBeenCalledWith(investigationProfile.profileId)
+  const started = vi.spyOn(f.runtime.engine, 'assignmentStarted')
   const ordinary = await f.acceptedTicket(), investigation = await acceptInvestigation(f)
+  expect(started).toHaveBeenCalledTimes(2)
   expect(ordinary.ticket.execution).not.toHaveProperty('profile')
   if (configured) expect(investigation.ticket.execution?.profile).toEqual(investigationRef)
   else expect(investigation.ticket.execution).not.toHaveProperty('profile')
@@ -235,15 +237,21 @@ it('bounds Profile lookup retries when the cache is invalidated again during the
   expect(adapter.state.get('binding', 'changing-profile')).toBeUndefined()
 })
 
-it.each([false, true])('isolates a lost running investigation binding during restart (frozen Profile missing: %s)', async missing => {
+it.each([
+  { missing: false, keepBinding: false },
+  { missing: true, keepBinding: false },
+  { missing: true, keepBinding: true },
+])('isolates a lost running investigation during restart (%j)', async ({ missing, keepBinding }) => {
   const f = await open()
   await saveExecutor(f, { investigationModel: investigationProfile })
   const { ticket, owner } = await acceptInvestigation(f), original = expectWorker(f, ticket, investigationProfile)
   const other = await f.acceptedTicket(), healthy = expectWorker(f, other.ticket, executorProfile)
   await saveExecutor(f, { investigationModel: assessorProfile })
   const restored = await restart(f, () => {
-    const state = new RuntimeState(join(f.root, 'paseo.sqlite'))
-    try { state.delete('binding', owner) } finally { state.close() }
+    if (!keepBinding) {
+      const state = new RuntimeState(join(f.root, 'paseo.sqlite'))
+      try { state.delete('binding', owner) } finally { state.close() }
+    }
     f.daemon.snapshots.delete(original.agentId)
     f.daemon.workspaces.delete(original.workspaceId!)
     if (missing) f.daemon.profiles = f.daemon.profiles.filter(item => item.profileId !== investigationProfile.profileId)
@@ -258,7 +266,7 @@ it.each([false, true])('isolates a lost running investigation binding during res
   expect(restored.adapter.binding(other.owner).agentId).toBe(healthy.agentId)
   if (missing) {
     expect(latestAssignment(current)?.report).toMatchObject({ state: 'failed', summary: expect.stringContaining(investigationProfile.profileId) })
-    expect(restored.adapter.state.get('binding', owner)).toBeUndefined()
+    expect(restored.adapter.state.get('binding', owner)?.agentId).toBe(keepBinding ? original.agentId : undefined)
   } else {
     expect(latestAssignment(current)?.state).toBe('running')
     expect(latestAssignment(current)?.report).toBeUndefined()
@@ -369,7 +377,7 @@ it.each(['interrupted turn', 'lost first ACK'] as const)('resends the full assig
   }
 })
 
-it.each(['available', 'missing', 'paused after creation'] as const)('recreates a lost worker binding for a transient retry using its frozen Profile (%s)', async condition => {
+it.each(['available', 'missing', 'paused after creation', 'remote only', 'remote and Profile'] as const)('recovers a transient retry using its frozen Profile (%s)', async condition => {
   const f = await open()
   await saveExecutor(f, { investigationModel: investigationProfile })
   const { ticket, owner } = await acceptInvestigation(f), original = expectWorker(f, ticket, investigationProfile)
@@ -390,11 +398,13 @@ it.each(['available', 'missing', 'paused after creation'] as const)('recreates a
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   try {
     f.adapter.context.emit('agent/error', { agent, error: Object.assign(new Error('Service Unavailable'), { status: 503 }) })
-    f.adapter.context.agents.delete(owner)
-    f.adapter.state.delete('binding', owner)
+    if (condition !== 'remote only' && condition !== 'remote and Profile') {
+      f.adapter.context.agents.delete(owner)
+      f.adapter.state.delete('binding', owner)
+    }
     f.daemon.snapshots.delete(original.agentId)
     f.daemon.workspaces.delete(original.workspaceId!)
-    if (condition === 'missing') f.daemon.profiles = f.daemon.profiles.filter(item => item.profileId !== investigationProfile.profileId)
+    if (condition === 'missing' || condition === 'remote and Profile') f.daemon.profiles = f.daemon.profiles.filter(item => item.profileId !== investigationProfile.profileId)
     await vi.advanceTimersByTimeAsync(15_000)
     if (condition === 'paused after creation') {
       await vi.waitFor(() => expect(f.runtime.store.settings().paused).toBe(true))
@@ -405,14 +415,15 @@ it.each(['available', 'missing', 'paused after creation'] as const)('recreates a
     }
   } finally { vi.useRealTimers() }
   const current = () => f.runtime.store.tickets.get(ticket.id)!
-  if (condition === 'missing') {
+  if (condition === 'missing' || condition === 'remote and Profile') {
     await vi.waitFor(() => expect(latestAssignment(current())?.report).toMatchObject({ state: 'failed', summary: expect.stringContaining(investigationProfile.profileId) }))
-    expect(f.adapter.state.get('binding', owner)).toBeUndefined()
+    expect(f.adapter.state.get('binding', owner)?.agentId).toBe(condition === 'missing' ? undefined : original.agentId)
+    expect(f.daemon.creates.filter(input => input.model === investigationProfile.model)).toHaveLength(1)
   } else {
     await vi.waitFor(() => expect(f.daemon.sent.some(row => row.agentId !== original.agentId && row.text.includes('Your last turn failed for a passing reason'))).toBe(true))
     const rebuilt = expectWorker(f, current(), investigationProfile)
     expect(rebuilt.agentId).not.toBe(original.agentId)
-    expect(f.daemon.sent.some(row => row.agentId === rebuilt.agentId && row.text.includes(ticket.origin.triggerId))).toBe(true)
+    expect(f.daemon.sent.filter(row => row.agentId === rebuilt.agentId && row.text.includes(ticket.origin.triggerId))).toHaveLength(1)
     expect(latestAssignment(current())?.report).toBeUndefined()
   }
   expect(latestAssignment(current())?.id).toBe(latestAssignment(ticket)?.id)
@@ -480,14 +491,15 @@ it.each([false, true])('resumes an ended investigation after clearing its settin
   expect(restored.daemon.sent.some(row => row.agentId === binding.agentId && row.text.includes(followup.id))).toBe(true)
 })
 
-it('uses the frozen Profile when queued input recreates an absent worker session', async () => {
+it.each([true, false])('restores the original assignment once before follow-ups (local binding lost: %s)', async lost => {
   const f = await open()
   await saveExecutor(f, { investigationModel: investigationProfile })
   const { ticket, trigger, owner } = await acceptInvestigation(f), original = expectWorker(f, ticket, investigationProfile)
   await saveExecutor(f, { investigationModel: null })
-  // Simulate a worker session for which resolveAgent can no longer find a local or remote binding.
-  f.adapter.context.agents.delete(owner)
-  f.adapter.state.delete('binding', owner)
+  if (lost) {
+    f.adapter.context.agents.delete(owner)
+    f.adapter.state.delete('binding', owner)
+  }
   f.daemon.snapshots.delete(original.agentId)
   f.daemon.workspaces.delete(original.workspaceId!)
   const create = vi.spyOn(f.adapter.context.sessionController, 'create')
@@ -498,9 +510,16 @@ it('uses the frozen Profile when queued input recreates an absent worker session
   const current = f.runtime.store.tickets.get(ticket.id)!
   expect(current.undelivered).toEqual([])
   expect(current.execution?.profile).toEqual(investigationRef)
-  expect(create).toHaveBeenCalledWith({ sessionId: owner, workspaceId: ticket.execution!.directory,
+  if (lost) expect(create).toHaveBeenCalledWith({ sessionId: owner, workspaceId: ticket.execution!.directory,
     agentPreset: 'dsh-superagent-worker', profileId: investigationProfile.profileId })
   const binding = expectWorker(f, current, investigationProfile)
   expect(binding.agentId).not.toBe(original.agentId)
-  expect(f.daemon.sent.some(row => row.agentId === binding.agentId && row.text.includes(followup.id))).toBe(true)
+  const next = { ...paseoTrigger(receiver, { id: 'next-question', from: 'operator', at: new Date().toISOString(),
+    text: 'Which stage?' }, []), threads: trigger.threads }
+  expect(f.runtime.receive(next)).toBe('stored')
+  await f.runtime.idle()
+  const sent = f.daemon.sent.filter(row => row.agentId === binding.agentId)
+  expect(sent[0]?.text).toContain(trigger.id)
+  expect(sent[0]?.text).toContain(trigger.text)
+  for (const id of [trigger.id, followup.id, next.id]) expect(sent.filter(row => row.text.includes(id))).toHaveLength(1)
 })

@@ -10,7 +10,7 @@ import { key, liveTicket, type StoredImageRef, type Ticket } from '../core/index
 import { mandateInstructions, ticketOfSession } from '../executor/paseo.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
-import type { Effects } from './effects.ts'
+import { Later, type Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
 import { RetryHealth } from './retry-health.ts'
 import { bundledSkills } from './skill-files.ts'
@@ -139,6 +139,21 @@ export class Sessions {
   async holds(sessionId: string, requestId: string): Promise<boolean> {
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     return !('error' in result) && await this.agentDelivery.holds(result.agent, key(requestId))
+  }
+  /** Check receipts and send against one remote worker. A replacement must get its own recovery check. */
+  async workerDelivery(sessionId: string, authorize: () => void) {
+    const result = await this.ctx.sessionController.resolveAgent(sessionId)
+    if ('error' in result) throw result.error
+    const remote = this.ctx.runtime?.binding(sessionId).agentId
+    const check = () => {
+      authorize()
+      if (remote !== this.ctx.runtime?.binding(sessionId).agentId) throw new Later('Worker changed during delivery')
+    }
+    return {
+      holds: (id: string) => this.agentDelivery.holds(result.agent, key(id)),
+      send: (id: string, text: string, mode: 'queue' | 'steer', images?: readonly StoredImageRef[], accepted?: () => void) =>
+        this.agentDelivery.send(result.agent, key(id), text, mode, this.host.lifetime, check, accepted, images),
+    }
   }
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,

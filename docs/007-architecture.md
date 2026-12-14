@@ -402,12 +402,15 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/runtime/lock.ts` | Exclusive lease acquired before application state initialization |
 | `src/runtime/paseo.ts` | Profile launches, Paseo timeline recovery, owned conversations and the private tool gateway |
 | `src/runtime/process.ts` | Bounded subprocess transport for setup and prepare commands |
+| `src/runtime/profiles.ts` | Live Profile catalog, availability checks and launch parameter cache |
+| `src/runtime/replacement.ts` | Atomic conversation replacement, retirement records and ownership of delivery receipts |
 | `src/runtime/session.ts` | Application transcript, tool scopes and thin managed-agent handles |
 | `src/runtime/snapshot.ts` | Length- and hash-delimited context frames for creation and subsequent deliveries |
 | `src/runtime/state.ts` | SQLite ledgers for bindings, deliveries, notices, shell jobs and child sessions |
 | `src/runtime/tool-cli.ts` | Session CLI for listing and invoking authorised application tools over the loopback gateway |
 | `src/runtime/tools.ts` | tools implementation |
 | `src/runtime/types.ts` | Local application contracts for sessions, messages, tools and models |
+| `src/runtime/workspaces.ts` | Project membership, workspace verification and durable creation retries |
 | `src/server/application.ts` | Standalone composition, lifecycle, shared limits and management handler |
 | `src/server/auth.ts` | Password-file loading and browser session cookies |
 | `src/server/config.ts` | Nonsecret configuration and private origin/host validation |
@@ -713,7 +716,11 @@ Most built-in instructions live in `prompts/*.md`, with one sentence per line jo
 
 The standalone service acquires one exclusive state-directory lock before opening either database or settings. `src/server/deployment.ts` persists the three machine limits with optimistic revisions; Runtime and the HTTP host read the same machine getters. The authenticated dashboard edits Sources, policy, execution, prompts and skills through the existing business API. Account changes request an application restart without changing the shared daemon.
 
-The panel reads Profiles through `GET models`. A changed Profile is validated against the live daemon, but settings keep only its Profile ID and name. New sessions resolve that identity to the Profile's current launch fields; the runtime caches the resolution for up to 30 minutes. The application gates startup on both roles. A worker keeps its resolved launch Profile for the life of its session. To change the main Profile, the runtime stages the replacement at idle and switches the binding after Paseo confirms creation. It then cancels and archives the previous conversation. A failed replacement leaves the previous binding in place and appears in runtime health.
+The panel reads Profiles through `GET models`. Settings store each selection’s ID and name. A new conversation checks availability against the daemon even when its launch parameters are cached for up to 30 minutes. The application gates startup on the assessor and executor roles. A dedicated investigation Profile is optional. A ticket records its selected investigation Profile when accepted and retains that ID across retries.
+
+To change the main Profile, the runtime stages the replacement at idle and switches the binding after Paseo confirms creation. It then cancels and archives the previous conversation. A failed replacement leaves the previous binding in place and appears in runtime health. An unconfirmed reservation keeps its original creation prompt so that replaying the same request after a lost response uses the same prompt. Confirmation releases that copy. The next input carries any newer context revision.
+
+Worker retries and follow-ups check assignment receipts against the resolved remote conversation. When the worker has lost its assignment, the executor restores the original trigger, assignment and images before continuing. The recovery check and delivery use the same remote ID. If the worker changes during delivery, the executor retries the check.
 
 The runtime hydrates the session and registers its tools before asking Paseo to create the agent. The creation prompt includes the current instructions and the CLI tool list. The agent receives the instance's Git and forge CLI settings, `SUPERAGENT_CONTROL_FILE` and a `PATH` prefix pointing at its `superagent-tool` executable. The CLI reads the bearer capability from that file and calls `POST /tools` or `POST /tool`. Cancellation aborts the tool requests for the session.
 

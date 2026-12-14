@@ -93,6 +93,27 @@ it.each([false, true])('reuses the persisted workspace and agent ID after an age
   expect(daemon.projects.size).toBe(1)
 })
 
+it('replays the original creation prompt after a lost response, then sends the current revision with the next input', async () => {
+  const daemon = sharedDaemon(), create = daemon.client.createAgent
+  vi.spyOn(daemon.client, 'createAgent').mockImplementationOnce(async input => {
+    await create(input)
+    throw new Error('Lost agent creation response')
+  })
+  const f = await open({ projectId }, daemon), owner = f.runtime.masterId
+  const before = f.runtime.prompts.current(), updated = 'Review the current application instructions.'
+  f.runtime.prompts.save({ ...before.config, communication: updated }, before.revision, 'panel')
+  await f.close(); fixture = undefined
+  fixture = await managedFixture({ projectId }, f.root, daemon)
+  expect(fixture.runtime.health.runtime?.state).toBe('ready')
+  expect(daemon.creates).toHaveLength(2)
+  expect(daemon.creates[1]!.idempotencyKey).toBe(daemon.creates[0]!.idempotencyKey)
+  expect(daemon.creates[1]!.systemPrompt === daemon.creates[0]!.systemPrompt).toBe(true)
+  expect(fixture.adapter.binding(owner).creationPrompt).toBeUndefined()
+  expect(daemon.snapshots.size).toBe(1)
+  await fixture.runtime.sessions.prompt(owner, 'after-recovery', 'Continue', 'steer')
+  expect(daemon.sent.at(-1)?.text).toContain(updated)
+})
+
 it('replays the identical workspace request after its successful response is lost before the SQLite commit', async () => {
   const daemon = sharedDaemon(), provision = daemon.client.createWorkspace
   vi.spyOn(daemon.client, 'createWorkspace').mockImplementationOnce(async input => { await provision(input); throw new Error('Lost workspace response') })
@@ -782,6 +803,18 @@ it.each([false, true])('restores a live legacy worker after its old Project is r
   expect(daemon.creates).toHaveLength(before)
 })
 
+it('refuses a follow-up checked against a different remote worker', async () => {
+  const daemon = sharedDaemon(), f = await open({ projectId }, daemon), { owner, ticket } = await f.acceptedTicket()
+  const original = f.adapter.binding(owner), delivery = await f.runtime.sessions.workerDelivery(owner, () => {})
+  expect(await delivery.holds(`assignment:${ticket.id}`)).toBe(true)
+  daemon.snapshots.delete(original.agentId)
+  daemon.workspaces.delete(original.workspaceId!)
+  await f.adapter.context.sessionController.resolveAgent(owner)
+  expect(f.adapter.binding(owner).agentId).not.toBe(original.agentId)
+  await expect(delivery.send('late-input', 'Stale follow-up', 'steer')).rejects.toThrow('Worker changed during delivery')
+  expect(daemon.sent.some(row => row.text.includes('Stale follow-up'))).toBe(false)
+})
+
 it.each([false, true])('resends a same-ID first assignment to a replacement worker after holds is false (old receipt finished: %s)', async finished => {
   const daemon = sharedDaemon(), f = await open({ projectId }, daemon), { owner, ticket } = await f.acceptedTicket(), original = f.adapter.binding(owner)
   const requestId = `assignment:${ticket.id}`, messageId = f.runtime.sessions.promptedId(requestId), id = `${owner}:${messageId}`
@@ -1258,6 +1291,9 @@ it('waits for previous assignment child cleanup before ensuring the original wor
     expect(current).toMatchObject({ agentId: original.agentId, nativeSessionId: original.nativeSessionId, assignmentId: assignment.id, generation: original.generation + 1 })
     expect(f.daemon.creates.filter(row => row.agentId === original.agentId)).toHaveLength(1)
     expect(f.adapter.binding(child.id).closed).toBe(true)
+    const resumed = f.runtime.store.tickets.get(ticket.id)!
+    expect(resumed.delivery).toBeUndefined()
+    expect(resumed.inputs.find(row => row.id === input.id)).toMatchObject({ deliveredTo: assignment.id, readAt: null })
     expect(f.daemon.sent.filter(row => row.messageId === delivery.remoteId)).toHaveLength(1)
     expect(await (await f.rpc(owner, 'tool', { name: 'orchestrator_read', args: { resource: 'guide' } })).json()).toHaveProperty('isError', true)
     f.daemon.showInput(f.daemon.sent.findIndex(row => row.messageId === delivery.remoteId))
